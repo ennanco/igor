@@ -1129,6 +1129,11 @@ Dependencies: milestones 0-16.
 - [ ] `M17.13` Add shell completions and man-page generation.
 - [ ] `M17.14` Produce reproducible release binaries for supported Linux targets.
 - [ ] `M17.15` Document installation through release binaries and Cargo.
+  - [x] Cargo-from-Git installation brought forward before M15 for personal
+    testing: pinned M14 revision, native prerequisites, updates, CPU-only quick
+    start and isolated installed-binary smoke. HTTPS Git installation and the
+    CI local-Git source command verified; see `tests/INSTALLATION.md`.
+  - [ ] Document packaged release-binary installation when releases exist.
 - [ ] `M17.16` Add release checks for licenses and dependency advisories.
 - [ ] `M17.17` Run all quality gates and opt-in integration suites on a clean
   machine or VM.

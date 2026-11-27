@@ -32,6 +32,19 @@ for the ordered implementation backlog.
 - Linux
 - Rust `1.97.1`
 - Git
+- A C compiler/linker and the usual Linux development headers (for native
+  dependencies compiled by Cargo), plus CA certificates for HTTPS downloads.
+
+On Debian/Ubuntu, install the native build prerequisites with:
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential pkg-config git ca-certificates
+```
+
+Install Rust through [rustup](https://rustup.rs/) if it is not already available.
+SQLite is compiled with the application; a separate SQLite server or system
+SQLite development package is not required.
 
 Docker is optional. Direct-process installations do not need the Docker CLI,
 daemon, socket, or Rust Docker client dependency. Docker jobs require a locally
@@ -321,7 +334,70 @@ snapshots and publication recovery after SIGKILL. The final report contains only
 the current comparable generation's observations. See the
 [acceptance evidence](crates/igor-cli/tests/report/README.md).
 
-## Install From Source
+## Install With Cargo From Git
+
+You can install the accepted Milestone 14 snapshot directly from GitHub without
+cloning the repository yourself or waiting for a packaged release:
+
+```bash
+rustup toolchain install 1.97.1 --profile minimal
+cargo +1.97.1 install \
+  --git https://github.com/ennanco/igor.git \
+  --rev 426392a802642dc30a517a950fc2224adcc5774c \
+  --locked \
+  igor-cli
+igor --version
+```
+
+The Cargo package is **`igor-cli`**; the installed command is **`igor`**. Ensure
+Cargo's binary directory (normally `$HOME/.cargo/bin`, or `$CARGO_HOME/bin` when
+overridden) is in `PATH`. No crates.io publication is needed for this command;
+Igor has not been published there. The installed version currently prints
+`igor 0.1.0`; the Git revision identifies the exact snapshot.
+
+For an installation separate from your usual Cargo binaries, add
+`--root "$HOME/.local/igor-m14"` to the installation command and invoke
+`"$HOME/.local/igor-m14/bin/igor"`, or add that directory to `PATH`.
+
+This Git installation has been verified with a fresh release-build directory and
+an isolated installed-binary smoke test: worker-only CPU job, captured logs,
+supervisor health and SQLite integrity/schema checks. See the
+[installation evidence and repeatable check](tests/INSTALLATION.md). It does not
+require Docker, a GPU, systemd, Telegram or coding agents. Clean-OS/VM release
+qualification remains part of Milestone 17.
+
+### Update An Existing Installation
+
+Finish active experiments before a planned upgrade. Stop foreground worker and
+supervisor processes with Ctrl-C, or stop installed user services with
+`igor service stop`. Back up an existing database before changing versions
+(use an existing directory and a new destination filename):
+
+```bash
+igor db backup /path/to/new/igor-before-upgrade.sqlite3
+```
+
+Choose the desired commit explicitly and reinstall into the same installation
+root (include your original `--root` if used):
+
+```bash
+cargo +1.97.1 install \
+  --git https://github.com/ennanco/igor.git \
+  --rev COMMIT_SHA \
+  --locked --force \
+  igor-cli
+igor --version
+```
+
+Check the target revision's Rust requirement before upgrading. Restart worker
+and supervisor with the newly installed binary; matching builds are required.
+For existing user units installed from that same binary path, use
+`igor service start`. If the installation path changed, regenerate the units
+with `igor service install --user` first. Cargo installation updates the binary;
+it does not itself start services or migrate a database. Worker startup applies
+the embedded migrations. See [database integrity](#database-integrity).
+
+## Install From A Local Checkout
 
 Igor does not have packaged releases yet. Clone the repository and install the
 `igor` binary with the pinned Rust toolchain:
@@ -334,7 +410,6 @@ cargo install --path crates/igor-cli --locked
 igor --version
 ```
 
-Ensure Cargo's binary directory, normally `$HOME/.cargo/bin`, is in `PATH`.
 During development, commands can instead be run without installing:
 
 ```bash
@@ -343,19 +418,41 @@ cargo run -p igor-cli -- --version
 
 ## Quick Start
 
-Igor projects are Git repositories. Initialize the portable project
-configuration and commit it before submitting work:
+Igor projects are Git repositories. For a first test, create a disposable project
+and initialize its portable configuration:
 
 ```bash
-cd /path/to/project
+mkdir igor-first-run
+cd igor-first-run
+git init
 igor init .
-git add .igor
-git commit -m "chore: configure Igor"
 ```
 
 `igor init` creates `.igor/project.toml` and the default report prompt. Machine
 state, logs, credentials, and host-specific settings remain outside the project
 in the configured XDG directories.
+
+For a small **CPU-only first test**, replace the generated `[resources]` block
+in `.igor/project.toml` with the following (other blocks may stay unchanged):
+
+```toml
+[resources]
+mode = "shared"
+cpu_threads = 1
+memory = 67108864
+timeout = 30
+gpu_count = 0
+```
+
+This reserves one CPU thread and 64 MiB of scheduling capacity, requests no GPU
+and gives the test job a 30-second timeout. The generated example otherwise uses
+exclusive-host mode. Commit the configuration before submitting work:
+
+```bash
+igor config check
+git add .igor
+git commit -m "chore: configure Igor"
+```
 
 Start the worker from the project in one terminal:
 
@@ -380,6 +477,12 @@ igor events JOB_ID
 igor logs --follow JOB_ID
 igor wait JOB_ID
 ```
+
+`igor wait` exits successfully only when the job succeeds. This first experiment
+needs only the worker. For optional extraction and reports, start
+`igor supervisor` in another terminal; with both daemons running, check
+`igor daemon health`. Alternatively, use the optional [user services](#user-services)
+instead of foreground daemons; a running `systemd --user` manager is required.
 
 After `igor family submit --file family.toml`, inspect the returned family ID:
 

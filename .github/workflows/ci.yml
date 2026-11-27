@@ -34,3 +34,12 @@ jobs:
 
       - name: Build documentation
         run: cargo doc --workspace --no-deps
+
+      - name: Install committed snapshot with Cargo
+        run: >-
+          cargo install --git "file://${GITHUB_WORKSPACE}" --rev "$GITHUB_SHA"
+          --locked --root "$RUNNER_TEMP/igor-install"
+          --target-dir "$GITHUB_WORKSPACE/target/install-smoke" igor-cli
+
+      - name: Smoke test installed binary
+        run: timeout 180s bash tests/install-smoke.sh "$RUNNER_TEMP/igor-install/bin/igor"

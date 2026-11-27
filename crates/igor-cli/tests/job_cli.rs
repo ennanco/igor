@@ -3442,12 +3442,7 @@ async fn fake_docker_timeout_records_failure_when_kill_races_with_exit() -> Test
         .ok_or("missing timed-out job")?;
     assert_eq!(detail.job.state, JobState::Failed);
     assert_eq!(detail.attempts[0].state, AttemptState::Failed);
-    let container = database
-        .jobs()
-        .container_for_attempt(running.attempt_id)
-        .await?
-        .ok_or("missing timed-out Docker container")?;
-    assert_eq!(container.state, DockerContainerState::Removed);
+    let container = wait_for_removed_container(&database, running.attempt_id).await?;
     assert_eq!(
         container.error.as_deref(),
         Some("docker_timeout: configured execution timeout elapsed")
@@ -3479,12 +3474,7 @@ async fn fake_docker_recovery_preserves_timeout_deadline() -> TestResult {
         .args(["wait", &job_id.to_string(), "--json"])
         .output()?;
     assert!(!waited.status.success());
-    let container = database
-        .jobs()
-        .container_for_attempt(running.attempt_id)
-        .await?
-        .ok_or("missing recovered timed-out Docker container")?;
-    assert_eq!(container.state, DockerContainerState::Removed);
+    let container = wait_for_removed_container(&database, running.attempt_id).await?;
     assert_eq!(
         container.error.as_deref(),
         Some("docker_timeout: configured execution timeout elapsed")
