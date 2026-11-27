@@ -809,35 +809,249 @@ Dependencies: milestone 14.
 
 ### Tasks
 
-- [ ] `M15.01` Define a coding-agent adapter interface around external
+- [x] `M15.01` Define a coding-agent adapter interface around external
   processes and structured results.
-- [ ] `M15.02` Load a versioned project report prompt.
-- [ ] `M15.03` Build an isolated report-context directory.
-- [ ] `M15.04` Ensure the context excludes secrets and unrelated project files.
-- [ ] `M15.05` Implement Pi print-mode invocation with `--no-session`.
-- [ ] `M15.06` Implement OpenCode server/API session creation and prompting.
-- [ ] `M15.07` Title OpenCode sessions with stable `igor:<action>:<id>` IDs.
-- [ ] `M15.08` Delete OpenCode sessions after success and failure.
-- [ ] `M15.09` Persist unfinished session cleanup before invoking OpenCode.
-- [ ] `M15.10` Clean stale Igor OpenCode sessions after supervisor restart.
-- [ ] `M15.11` Implement the OpenCode CLI fallback with JSON session-ID parsing.
-- [ ] `M15.12` Capture agent output without exposing the final report path for
+- [x] `M15.02` Load a versioned project report prompt.
+- [x] `M15.03` Build an isolated report-context directory.
+- [x] `M15.04` Ensure the context excludes secrets and unrelated project files.
+- [x] `M15.05` Implement Pi print-mode invocation with `--no-session`.
+- [x] `M15.06` Implement OpenCode server/API session creation and prompting.
+- [x] `M15.07` Title OpenCode sessions with stable `igor:<action>:<id>` IDs.
+- [x] `M15.08` Delete OpenCode sessions after success and failure.
+- [x] `M15.09` Persist unfinished session cleanup before invoking OpenCode.
+- [x] `M15.10` Clean stale Igor OpenCode sessions after supervisor restart.
+- [x] `M15.11` Implement the OpenCode CLI fallback with JSON session-ID parsing.
+- [x] `M15.12` Capture agent output without exposing the final report path for
   direct modification.
-- [ ] `M15.13` Validate agent-produced Markdown before atomic publication.
-- [ ] `M15.14` Persist provider, model, prompt, context, and output hashes.
-- [ ] `M15.15` Implement generator selection in project configuration.
-- [ ] `M15.16` Implement `--generator deterministic|opencode|pi`.
-- [ ] `M15.17` Add `igor agents sessions` and cleanup commands.
-- [ ] `M15.18` Add fake-agent contract tests and opt-in real-agent smoke tests.
+- [x] `M15.13` Validate agent-produced Markdown before atomic publication.
+- [x] `M15.14` Persist provider, model, prompt, context, and output hashes.
+- [x] `M15.15` Implement generator selection in project configuration.
+- [x] `M15.16` Implement `--generator deterministic|opencode|pi`.
+- [x] `M15.17` Add `igor agents sessions` and cleanup commands.
+- [x] `M15.18` Add fake-agent contract tests and opt-in real-agent smoke tests.
+
+M15.01 defines the in-memory `CodingAgentAdapter`/`AgentSessionRecorder` boundary
+in core, using boxed Send futures and caller-owned session recording independent
+of the generation result. Requests contain action/run identity, context directory,
+frozen prompt and optional model-service identity; no database or final report
+path is supplied. API adapters must record IDs before prompting; CLI adapters at
+the first structured ID event. Cleanup is independent/idempotent, and Pi cannot
+construct a saved-session handle. Unknown model/version stays unknown; typed
+process/protocol/cancellation failures and payload-safe Debug are provided.
+Seven fake-adapter/identity tests pass, including Send/dyn dispatch, cancellation
+and failed recording. These are interface exercises, not real-provider acceptance
+or durable cleanup tests. Independent review, workspace Clippy, format and docs
+pass. SQLite v23/protocol v22 are unchanged.
+
+M15.02 adds `load_report_prompt` and an owned, serializable v1 `ReportPrompt`
+snapshot (text, project-relative path, project ID, current Git commit/blob IDs,
+SHA-256). Only the chosen prompt must match HEAD and the stage-0 index exactly;
+unrelated dirty files are allowed. Prompt provenance is independent of experiment
+revision so improved analysis instructions do not require rerunning a family.
+The loader performs no writes, default creation, normalization or filtering;
+rejects uncommitted/invalid/oversized text and unsafe paths; bounds reads; checks
+descriptor, file and ancestor identities; and revalidates HEAD/index after capture.
+Git children receive a cleared environment with PATH and fixed controls, literal
+pathspecs and bounded stdout. Tests cover exact bytes/immutability, index rejection,
+SHA-1/SHA-256, nested projects/worktrees, literal filenames, isolated environment
+and FIFO cases, plus four in-capture mutations. Eleven integration tests and one
+unit parent pass (one isolated child entry is ignored outside its parents), along
+with independent review, strict workspace Clippy, format, docs and diff-check.
+This is capture only: runtime adapters, queue/ledger integration and context
+staging remain later M15 tasks.
+Versions are unchanged.
+
+M15.03 adds `stage_agent_report_context`/`AgentContextDirectory`: per-invocation
+private directory, fixed-name snapshot files and a v1 manifest with action/run/
+project/family/generation identity, prompt provenance and per-file size/SHA-256.
+Serialization is bounded before directory creation (16 MiB aggregate, including
+manifest; previous Markdown at most 1 MiB). Files/directories are private and
+synced before the owner is returned. Descriptor-relative creation/removal and
+identity/hash preflight protect cleanup; changed, linked, replaced or unknown
+entries are preserved without recursion. A failed parent sync can be retried
+without adopting a newly reused path. Ten integration tests plus a unit parent
+cover permissions, hashes, concurrency, boundaries, replacements, staging faults,
+cleanup retries and exec descriptor closure (one child helper ignored outside its
+parent). Strict workspace Clippy, format, docs and diff-check pass. Filesystem
+materialization is not content sanitization. No external agent or database
+integration/version change in this task.
+
+M15.04 replaces raw context export with explicit report-only DTOs shared by every
+view. Repository/host paths, names, commands, raw errors, configuration paths,
+artifact metadata/Other detail and repair payloads cannot serialize through this
+projection. Typed identities/states, checked fingerprints, finite numerical
+metrics/classes/selection, artifact IDs and repair-presence summaries remain.
+Unreported/invalid metadata stays unknown. Prompt and previous Markdown are never
+silently edited: recognizable credential/host-path content rejects staging before
+filesystem effects. These conservative checks do not prove that arbitrary or
+encoded user-supplied text is secret-free. Manifest v2 distinguishes bounded raw
+source hashing from projection v1/file hashes; the raw source is never staged.
+`agent_request` binds a verified bundle to exact frozen prompt provenance. Fifteen
+integration tests and the staging/cleanup unit parent pass, including no-exposure
+sentinels across every file, preserved scientific data, unchanged source and
+aggregate bounds. SQLite/protocol and the deterministic report path are unchanged.
+
+M15.05 adds the daemon `PiPrintAdapter`: literal `--print --no-session --mode json`
+invocation, tools/auto-input discovery disabled, isolated HOME/XDG/Pi state and
+only explicitly supplied provider credential variables. Core freezes a verified
+report-input envelope v1 (32 MiB cap) into the request; Pi reads it on stdin,
+without reopening input files or receiving the final report path. Anonymous
+temporary cwd avoids Pi's automatic system-prompt disclosure of the input-bundle
+path. Concurrent bounded stdout/stderr, JSON completion/settlement validation,
+observed model identity, optional deadline and cancellation are implemented.
+Process-group cleanup observes exit with WNOWAIT before signaling/reaping, including
+pipe-holding descendants. Runtime namespace replacement preserves foreign data.
+Eleven fake-process tests and core agent/context tests pass with workspace strict
+Clippy, format, docs and diff-check. Pi 1.5.2 help/public protocol code was inspected;
+no real model invocation or A15.01 acceptance is claimed. CLI/supervisor selection
+and real-provider opt-in smoke remain later tasks. SQLite v23/protocol v22 are
+unchanged.
+
+M15.06–M15.07 add `OpenCodeApiAdapter` for the published V2 `/api/*` profile:
+explicit neutral server location/report agent, effective final wildcard deny,
+idempotent session/message IDs, stable Igor title and ownership metadata. The
+session sink acknowledges its ID before prompting; queued ACK, wait, final outcome
+and bounded/paged message history are checked independently. Report selection uses
+creation timestamps and exact own user input, not page/ID ordering or an earlier
+success. Explicit cleanup validates ownership, descendants and foreign inputs;
+automatic cleanup and durable pre-create intents are separate layers below.
+Redirects/proxies/ambient credentials are disabled; optional Basic auth is explicit
+and redacted. Ten mock-server tests pass with Pi regression tests, strict workspace
+Clippy, format, docs and diff-check. Public OpenAPI/permission semantics inspected;
+no real server session or inference called, and no acceptance claimed. CLI/worker/
+supervisor integration remains pending.
+
+M15.08 adds the managed `start_report`/`generate_with_cleanup` lifecycle with
+independent generation and cleanup receipts. Success, failure, recorder errors,
+panic, timeout and waiter cancellation trigger request-bound cleanup; a separate
+30-second budget does not discard a valid report or mask the original error.
+An owned background task completes cleanup after waiter drop; explicit cancel/wait
+allows graceful runtime draining. Unconfirmed creates remain Pending even after
+404/best-effort deletion, covering a delayed remote create. No-create failures do
+not probe predicted sessions. Cleanup revalidates frozen input/model/scope and
+descendants before DELETE, preserving changed or foreign state. Twenty mock API
+tests (ten lifecycle), a terminal-result cancellation unit test, workspace Clippy,
+format, docs and diff-check pass. This is process-local SDK lifecycle support;
+durable intents/claims/restart reconciliation and the pre-retirement result journal
+are still required before real consumer integration. The durable reservation layer
+is described next; output journaling remains M15.14.
+
+M15.09 adds SQLite v24 scoped `agent_sessions` intents, immutable peer/input/model
+binding and one-shot invocation/retirement states. `start_persisted_report` commits
+the reservation before any HTTP request; the persistent recorder authorizes
+create/prompt/delete, heartbeats both resource and live parent leases and journals
+cleanup independently of output. Cleanup claims can outlive the report action;
+stale claims cannot authorize, observe, renew or ACK. Since SQLite cannot revoke
+an already sent DELETE, an unprepared run with a managed session is never rebound
+to another generation lease: a new run gets a new physical session ID. Only a
+prepared output with retired sessions can resume publication, never reinvocation.
+Unconfirmed creation stays pending despite 404. Legacy rows remain unknown and
+unadopted. Ten new core tests and four DB/mock integration tests pass; the full
+workspace all-features serial suite (247 persistence), strict Clippy, fmt/docs and
+diff-check pass. No actual server/model calls. Protocol remains v22.
+
+M15.10 adds an independent supervisor recovery worker, one intent at a time with
+60s claims/heartbeat and a 30s HTTP cleanup budget. Global private-user config
+explicitly authorizes up to 32 OpenCode endpoints and supplies credentials outside
+the journal; bounded nonblocking reads reject symlinks/nonregular files and require
+private permissions for passwords. Endpoint-filtered claims skip unauthorized
+sessions without starving eligible work. No-create intents retire locally;
+uncertain creation remains pending after 404. Pending receipts use configurable
+1–3600s backoff (default60); shutdown drops in-flight work for lease-based replay.
+New tests cover config/privacy/limits/FIFO, independent SQLite reopen, no-create,
+uncertain create, live leases, backoff and a real supervisor startup recovering
+failed deletion without another generation. M15.11–M15.18, output journaling M15.14
+and acceptances remain open. Full workspace all-features serial tests, strict
+Clippy, format, docs and diff-check pass (247 persistence, 27 OpenCode tests).
+
+M15.11 adds an explicit `OpenCodeCliAdapter` for the local OpenCode 1.19.5
+`--pure run --format json` profile. It uses literal argv, stdin with the verified
+report envelope, a required private state parent and per-invocation HOME/XDG/DB,
+with no ambient config/auth or project tools. A local 0600 intent is synced before
+spawn; the first structured sessionID is journaled/synced and sent to the caller's
+session sink while the process is live. Strict single-message JSON parsing rejects
+foreign/mixed IDs, duplicate parts, tools, truncation, extra turns and incomplete
+streams; model/version not observed in events remain unknown. Bounded concurrent
+pipes, timeout/drop/descendant cleanup and independent idempotent session-delete
+are tested with eight fake-process cases. Runtime evidence is retained on adapter
+drop, including failure before any ID; cleanup checks owned runtime identities.
+The SDK does not auto-switch from an uncertain API invocation to CLI. Integrating
+CLI local-intent restart discovery/claims into session management and activation
+is still required in M15.15–M15.18, alongside M15.14's pre-retirement output journal;
+the M15.10 supervisor currently recovers API scopes only. No real model/session
+was invoked. SQLite24/protocol22 remain unchanged; M15.12–18/acceptances are open.
+Validation also reproduced a project-register/remove WAL reader-upgrade race with
+an independent writer; both now reserve the writer before reading, with a regression
+test that fails on the prior implementation. The existing API heartbeat fixture
+uses a 3s lease and a 3.3s wait (still outliving the initial lease), avoiding its
+previous 1s scheduling margin. Full workspace all-features serial tests pass
+(248 persistence, 35 OpenCode), with strict Clippy, format, docs and diff-check.
+
+M15.12 adds `capture_agent_report` and immutable `CapturedAgentReport`: verified
+input is required before adapter invocation; captured text is bound to backend,
+action/run/context/prompt/input and requested model with exact size/output SHA.
+No destination, file I/O, publication or cleanup is part of capture. Extracted
+UTF-8 bytes remain unchanged under a 64MiB bound, including text not yet valid as
+Markdown; observed metadata stays separate from requested metadata. Read-only
+request validation rejects stale run/input/context/model reuse. Three core tests,
+an unverified-request contract test and three concrete transport tests cover
+capture plus successful/failed generation with binary handwritten destinations
+kept intact and undisclosed. M15.13 validation, M15.14 durable journaling and
+consumer integration remain pending; SQLite24/protocol22 unchanged.
+Full workspace all-features serial tests, strict Clippy, format, docs and
+diff-check pass (248 persistence, 37 OpenCode, 12 Pi tests). No real model calls.
+
+M15.13 adds a bounded CommonMark/GFM validator and a typed validated capture
+required by the agent-specific staging API. The policy preserves accepted bytes,
+requires prose and explicitly closed top-level fences, and rejects raw HTML,
+images, reserved ownership markers, disallowed controls and links other than
+fragments or HTTPS URLs without userinfo. Staging verifies the request, selected
+generator and exact ready context, then uses the existing ownership and atomic
+publication checks. Three validator tests and one staging integration test pass,
+as do workspace all-features serial tests, strict Clippy, format, docs and diff
+check. Durable provenance and the live consumer remain subsequent tasks.
+
+M15.14 adds SQLite v25 with immutable validated Markdown and provenance per
+report run, plus a separate terminal generation outcome. Managed OpenCode API
+runs commit a capture or failure before session cleanup. Restart recovery skips
+sessions with an authorized output read and no committed result, preserving the
+remote source for reconciliation. The report repository also journals private
+CLI/Pi captures under a live claim. Tested exact replay and reopen, stale owner
+rejection and a failed COMMIT that prevents DELETE even after restart. Next:
+wire generator selection and durable publication into the report consumer.
+
+M15.15 connects the frozen project generator to the supervisor: deterministic,
+Pi or managed OpenCode API, with operator-owned backend settings and no fallback.
+SQLite v26 supports publication-only replay from a sealed body even if API
+cleanup is still pending. An unsettled API session without a sealed body blocks
+another invocation for that action. Fake Pi exercises project selection through
+publication; mock OpenCode tests cover claim takeover and replay without another
+prompt. The CLI override and operator session commands are subsequent tasks.
 
 ### Acceptance
 
-- [ ] `A15.01` Pi leaves no saved session when invoked by Igor.
-- [ ] `A15.02` OpenCode sessions disappear after Igor finishes.
-- [ ] `A15.03` A power-loss fixture leaves a cleanup record that succeeds after
+- [x] `A15.01` Pi leaves no saved session when invoked by Igor.
+- [x] `A15.02` OpenCode sessions disappear after Igor finishes.
+- [x] `A15.03` A power-loss fixture leaves a cleanup record that succeeds after
   restart.
-- [ ] `A15.04` Agent failure preserves the deterministic report and experiment
+- [x] `A15.04` Agent failure preserves the deterministic report and experiment
   state.
+
+Live verification: Pi 1.6.1 produced valid Markdown with GPT-6.2 Sol (`low`)
+via ChatGPT OAuth and left the private runtime base empty. OpenCode 2.4.2
+passed the V2 smoke with GPT-6.2 Sol via ChatGPT OAuth: Igor journaled valid
+Markdown, retired the session and verified HTTP 404 for its exact ID. The
+earlier 1.19.5 API preflight failed before generation. Neither live test used
+API-key billing.
+
+Closing review follow-up: the supervisor now reclaims interrupted output reads,
+verifies the existing prompt and response, and commits the recovered body before
+deletion. A SIGKILL fixture covers this window through publication without a
+second prompt; foreign history and failed commits preserve the remote session.
+
+Milestone 15 accepted after independent closure review confirmed the recovery
+fix. SQLite v26 and daemon protocol v24. The complete workspace suite, strict
+Clippy, format and documentation checks passed after the fix.
 
 ## Milestone 16: Assisted Diagnosis And Family Repair
 

@@ -9,6 +9,131 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+fn agent_request(
+    project: &Project,
+    config: &ReportConfig,
+    context: &ReportContext,
+) -> Result<igor_core::AgentRequest, Box<dyn Error>> {
+    use std::process::Command;
+    igor_core::initialize_project(&project.root, false)?;
+    for args in [
+        vec!["init", "-q", "--template="],
+        vec!["add", ".igor"],
+        vec!["commit", "-qm", "test prompt"],
+    ] {
+        let status = Command::new("git")
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&project.root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()?;
+        assert!(status.success());
+    }
+    let prompt = igor_core::load_report_prompt(project, config)?;
+    let base = project.root.join("contexts");
+    fs::create_dir(&base)?;
+    let staged = igor_core::stage_agent_report_context(
+        &base,
+        igor_core::ActionId::new(),
+        igor_core::ReportId::new(),
+        context,
+        &prompt,
+        None,
+    )?;
+    Ok(staged.agent_request(&prompt, None)?)
+}
+
+#[test]
+fn agent_validation_and_binding_precede_owned_atomic_replacement() -> TestResult {
+    use igor_core::{
+        AgentBackend, AgentOutput, CapturedAgentReport, stage_agent_generated_report,
+        validate_agent_markdown,
+    };
+    let (_dir, project, mut config, context) = fixture()?;
+    let request = agent_request(&project, &config, &context)?;
+    let capture = |body: &str| {
+        CapturedAgentReport::capture(
+            &request,
+            AgentBackend::Pi,
+            AgentOutput {
+                markdown: body.into(),
+                model: None,
+                agent_version: None,
+            },
+        )
+    };
+    let original = stage_generated_report(&project, &config, &context)?.publish()?;
+    let before = fs::read(&original.path)?;
+    let entries = || fs::read_dir(&project.root).map(Iterator::count);
+    let count = entries()?;
+    assert!(validate_agent_markdown(capture("Paragraph.\n\n<script>test</script>")?).is_err());
+    let body = "# Agent report\r\n\r\nExact body with π and 0.82.\r\n";
+    let accepted = validate_agent_markdown(capture(body)?)?;
+    assert!(matches!(
+        stage_agent_generated_report(&project, &config, &context, &request, &accepted),
+        Err(GeneratedReportError::AgentBindingMismatch)
+    ));
+    config.generator = ReportGenerator::Pi;
+    let mut changed = context.clone();
+    changed.family.name.push_str(" changed");
+    assert!(matches!(
+        stage_agent_generated_report(&project, &config, &changed, &request, &accepted),
+        Err(GeneratedReportError::AgentBindingMismatch)
+    ));
+    let foreign = igor_core::AgentRequest::new(
+        request.action_id(),
+        igor_core::ReportId::new(),
+        request.context_directory().into(),
+        request.prompt().into(),
+        None,
+    )?;
+    assert!(matches!(
+        stage_agent_generated_report(&project, &config, &context, &foreign, &accepted),
+        Err(GeneratedReportError::AgentBindingMismatch)
+    ));
+    assert_eq!(entries()?, count);
+    assert_eq!(fs::read(&original.path)?, before);
+
+    let staged = stage_agent_generated_report(&project, &config, &context, &request, &accepted)?;
+    assert_eq!(fs::read(&original.path)?, before);
+    let published = staged.publish()?;
+    let written = fs::read(&published.path)?;
+    let (claim, published_body) = written.split_at(
+        written
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or("missing claim")?
+            + 1,
+    );
+    assert_eq!(published_body, body.as_bytes());
+    assert!(String::from_utf8_lossy(claim).contains(accepted.capture().sha256()));
+
+    let staged = stage_agent_generated_report(&project, &config, &context, &request, &accepted)?;
+    let manuscript = b"handwritten replacement\0\xff";
+    fs::write(&published.path, manuscript)?;
+    assert!(staged.publish().is_err());
+    assert_eq!(fs::read(&published.path)?, manuscript);
+    assert!(
+        stage_agent_generated_report(&project, &config, &context, &request, &accepted)
+            .is_err_and(not_owned)
+    );
+    assert_eq!(entries()?, count);
+    Ok(())
+}
+
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn fixture() -> Result<(TempDir, Project, ReportConfig, ReportContext), Box<dyn Error>> {

@@ -14,6 +14,72 @@ async fn ready() -> Result<FamilyFixture, Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn manual_generator_override_is_nonce_bound_and_survives_retry() -> TestResult {
+    use igor_core::ReportGenerator::{Opencode, Pi};
+    let fixture = ready().await?;
+    let selected = candidate(&fixture).await?;
+    let database = &fixture.database;
+    let actions = database.actions();
+    let request = ActionId::new();
+    assert!(matches!(
+        actions
+            .enqueue_manual_report_with_generator(&selected, &Default::default(), request, Some(Pi))
+            .await,
+        Err(PersistenceError::ReportDisabled)
+    ));
+    let receipt = actions
+        .enqueue_manual_report_with_generator(&selected, &enabled(), request, Some(Pi))
+        .await?;
+    assert_eq!(receipt.generator, Pi);
+    assert_eq!(receipt.generator_override, Some(Pi));
+    assert_eq!(
+        actions
+            .enqueue_manual_report_with_generator(&selected, &Default::default(), request, Some(Pi))
+            .await?,
+        receipt
+    );
+    for changed in [None, Some(Opencode)] {
+        assert!(matches!(
+            actions
+                .enqueue_manual_report_with_generator(&selected, &enabled(), request, changed)
+                .await,
+            Err(PersistenceError::Conflict {
+                entity: "report request generator"
+            })
+        ));
+    }
+    sqlx::query("UPDATE actions SET state='failed', attempts=3 WHERE id=?")
+        .bind(request.to_string())
+        .execute(database.pool())
+        .await?;
+    let live = igor_core::ReportConfig {
+        generator: Opencode,
+        ..enabled()
+    };
+    let retry = actions
+        .retry_family_report(&selected, &live, ActionId::new())
+        .await?;
+    assert_eq!(retry.report, receipt);
+    let claim = actions
+        .claim_report("override fixture", Duration::from_secs(30))
+        .await?
+        .ok_or("report claim")?;
+    let ReportPreparation::Ready(prepared) = actions.prepare_report(&claim, &live).await? else {
+        return Err("override must survive live default change".into());
+    };
+    assert_eq!(prepared.config().generator, Pi);
+    let changed_output = igor_core::ReportConfig {
+        output: "other.md".into(),
+        ..live
+    };
+    assert!(matches!(
+        actions.prepare_report(&claim, &changed_output).await?,
+        ReportPreparation::Cancelled
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_report_requests_replay_without_rewriting_policy_or_retry_budget() -> TestResult {
     let fixture = ready().await?;
     let database = &fixture.database;

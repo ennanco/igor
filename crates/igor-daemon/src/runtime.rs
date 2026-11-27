@@ -424,6 +424,25 @@ async fn handle_request(
                 }
             }
         }
+        Request::AgentSessionCleanup { project_id, id } => {
+            if role != DaemonRole::Supervisor {
+                return ResponseEnvelope::failure(ProtocolError::invalid_request(
+                    "agent cleanup requires the supervisor",
+                ));
+            }
+            match crate::agent_session_recovery::clean_by_id(database, paths, id, project_id).await
+            {
+                Ok(result) => ResponseEnvelope::success(Response::AgentSessionCleanup {
+                    project_id,
+                    id,
+                    result,
+                }),
+                Err(reason) => {
+                    tracing::warn!(%reason, %id, "operator agent cleanup failed");
+                    ResponseEnvelope::failure(ProtocolError::internal())
+                }
+            }
+        }
         _request if role != DaemonRole::Worker => ResponseEnvelope::failure(
             ProtocolError::invalid_request("operational requests must be sent to the worker"),
         ),
@@ -433,6 +452,14 @@ async fn handle_request(
         },
         Request::StorageStatus { project_id } => match database.storage_status(project_id).await {
             Ok(status) => ResponseEnvelope::success(Response::StorageStatus(status)),
+            Err(error) => persistence_response(error),
+        },
+        Request::AgentSessions { project_id, after } => match database
+            .agent_sessions()
+            .list_managed(project_id, after)
+            .await
+        {
+            Ok(page) => ResponseEnvelope::success(Response::AgentSessions(page)),
             Err(error) => persistence_response(error),
         },
         Request::GcPlan {
@@ -559,12 +586,18 @@ async fn handle_request(
             family_id,
             project_id,
             request_id,
-        } => handle_report_request(database, family_id, project_id, request_id, false).await,
+            generator,
+        } => {
+            handle_report_request(
+                database, family_id, project_id, request_id, false, generator,
+            )
+            .await
+        }
         Request::ReportRetry {
             family_id,
             project_id,
             request_id,
-        } => handle_report_request(database, family_id, project_id, request_id, true).await,
+        } => handle_report_request(database, family_id, project_id, request_id, true, None).await,
         Request::FamilySupersede {
             project_id,
             family_id,
@@ -708,6 +741,7 @@ async fn handle_report_request(
     project_id: Option<igor_core::ProjectId>,
     request_id: igor_core::ActionId,
     retry: bool,
+    generator: Option<igor_core::ReportGenerator>,
 ) -> ResponseEnvelope {
     if retry {
         match database
@@ -728,6 +762,11 @@ async fn handle_report_request(
             .await
         {
             Ok(Some(receipt)) => {
+                if receipt.generator_override != generator {
+                    return persistence_response(PersistenceError::Conflict {
+                        entity: "report request generator",
+                    });
+                }
                 return ResponseEnvelope::success(Response::ReportRequested(receipt));
             }
             Ok(None) => {}
@@ -773,7 +812,7 @@ async fn handle_report_request(
     } else {
         match database
             .actions()
-            .enqueue_manual_report(&candidate, &policy, request_id)
+            .enqueue_manual_report_with_generator(&candidate, &policy, request_id, generator)
             .await
         {
             Ok(receipt) => ResponseEnvelope::success(Response::ReportRequested(receipt)),
@@ -932,6 +971,28 @@ fn validate_response(
         (Request::Version, Response::Version(value)) => value.role == role,
         (Request::DatabaseStatus, Response::DatabaseStatus(value)) => value.role == role,
         (Request::Resources, Response::Resources { .. }) => role == DaemonRole::Worker,
+        (Request::AgentSessions { project_id, after }, Response::AgentSessions(page)) => {
+            role == DaemonRole::Worker
+                && *project_id == page.project_id
+                && page.sessions.len() <= igor_core::persistence::AGENT_SESSION_PAGE_SIZE
+                && page.sessions.iter().all(|row| {
+                    project_id.is_none_or(|id| id == row.project_id)
+                        && after.is_none_or(|id| row.id > id)
+                })
+                && page.sessions.windows(2).all(|rows| rows[0].id < rows[1].id)
+                && page.next_after.is_none_or(|id| {
+                    page.sessions.len() == igor_core::persistence::AGENT_SESSION_PAGE_SIZE
+                        && page.sessions.last().is_some_and(|row| row.id == id)
+                })
+        }
+        (
+            Request::AgentSessionCleanup { project_id, id },
+            Response::AgentSessionCleanup {
+                project_id: scope,
+                id: target,
+                ..
+            },
+        ) => role == DaemonRole::Supervisor && project_id == scope && id == target,
         (Request::StorageStatus { project_id }, Response::StorageStatus(status)) => {
             role == DaemonRole::Worker && *project_id == status.project_id
         }
@@ -1030,6 +1091,7 @@ fn validate_response(
                 family_id,
                 project_id,
                 request_id,
+                generator,
             },
             Response::ReportRequested(receipt),
         ) => {
@@ -1039,6 +1101,8 @@ fn validate_response(
                 && project_id.is_none_or(|id| id == receipt.project_id)
                 && receipt.generation.number > 0
                 && receipt.output.is_absolute()
+                && *generator == receipt.generator_override
+                && generator.is_none_or(|value| value == receipt.generator)
         }
         (
             Request::ReportRetry {
@@ -1054,6 +1118,10 @@ fn validate_response(
                 && project_id.is_none_or(|id| id == receipt.report.project_id)
                 && receipt.report.generation.number > 0
                 && receipt.report.output.is_absolute()
+                && receipt
+                    .report
+                    .generator_override
+                    .is_none_or(|value| value == receipt.report.generator)
         }
         (Request::AttemptLogs { job_id, attempt_id }, Response::Logs(logs)) => {
             role == DaemonRole::Worker && *job_id == logs.job_id && *attempt_id == logs.attempt_id
@@ -1319,6 +1387,8 @@ mod tests {
                 },
                 output: "/fixture/RESULTS.md".into(),
                 state: igor_core::ActionState::Pending,
+                generator: igor_core::ReportGenerator::Pi,
+                generator_override: Some(igor_core::ReportGenerator::Pi),
             },
         };
         assert!(
@@ -1365,6 +1435,7 @@ mod tests {
             family_id,
             project_id: Some(project_id),
             request_id,
+            generator: Some(igor_core::ReportGenerator::Pi),
         };
         let receipt = igor_core::ReportRequestReceipt {
             action_id: request_id,
@@ -1378,6 +1449,8 @@ mod tests {
             },
             output: "/fixture/RESULTS.md".into(),
             state: igor_core::ActionState::Pending,
+            generator: igor_core::ReportGenerator::Pi,
+            generator_override: Some(igor_core::ReportGenerator::Pi),
         };
         assert!(
             validate_response(
@@ -1395,7 +1468,15 @@ mod tests {
             )
             .is_err()
         );
-        for field in ["nonce", "family", "project", "output", "generation"] {
+        for field in [
+            "nonce",
+            "family",
+            "project",
+            "output",
+            "generation",
+            "generator",
+            "override",
+        ] {
             let mut wrong = receipt.clone();
             match field {
                 "nonce" => wrong.action_id = igor_core::ActionId::new(),
@@ -1403,6 +1484,8 @@ mod tests {
                 "project" => wrong.project_id = igor_core::ProjectId::new(),
                 "output" => wrong.output = "relative.md".into(),
                 "generation" => wrong.generation.number = 0,
+                "generator" => wrong.generator = igor_core::ReportGenerator::Opencode,
+                "override" => wrong.generator_override = None,
                 _ => unreachable!(),
             }
             assert!(

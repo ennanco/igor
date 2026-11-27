@@ -77,8 +77,27 @@ fn worker_and_supervisor_support_health_and_status() -> Result<(), Box<dyn Error
         .output()?;
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout)?;
-    assert_eq!(status[0]["database"]["schema_version"], 23);
+    assert_eq!(status[0]["database"]["schema_version"], 26);
     assert_eq!(status[1]["database"]["integrity"], "ok");
+
+    let sessions = command(&home, temporary.path())
+        .args(["agents", "sessions", "--json"])
+        .output()?;
+    assert!(
+        sessions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sessions.stderr)
+    );
+    let page: serde_json::Value = serde_json::from_slice(&sessions.stdout)?;
+    assert_eq!(page["sessions"], serde_json::json!([]));
+    let missing = igor_core::AgentSessionId::new().to_string();
+    let cleanup = command(&home, temporary.path())
+        .args(["agents", "sessions", "cleanup", &missing, "--json"])
+        .output()?;
+    assert!(!cleanup.status.success());
+    let receipt: serde_json::Value = serde_json::from_slice(&cleanup.stdout)?;
+    assert_eq!(receipt["id"], missing);
+    assert_eq!(receipt["result"]["status"], "not_found");
 
     let resources = command(&home, temporary.path())
         .args(["resources", "--json"])

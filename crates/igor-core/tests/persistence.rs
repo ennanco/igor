@@ -46,6 +46,8 @@ async fn drop_report_ledger(database: &Database) -> TestResult {
     Ok(())
 }
 
+#[path = "persistence/agent_sessions.rs"]
+mod agent_session_cases;
 #[path = "persistence/owned_failed_outputs.rs"]
 mod owned_failed_outputs;
 #[path = "persistence/report_actions.rs"]
@@ -271,6 +273,8 @@ async fn empty_database_upgrades_to_checksummed_latest_schema() -> TestResult {
     let expected_tables: BTreeSet<String> = [
         "_sqlx_migrations",
         "actions",
+        "agent_report_outcomes",
+        "agent_report_outputs",
         "agent_sessions",
         "artifacts",
         "attempts",
@@ -358,7 +362,7 @@ async fn empty_database_upgrades_to_checksummed_latest_schema() -> TestResult {
     )
     .fetch_all(database.pool())
     .await?;
-    assert_eq!(ledger.len(), 23);
+    assert_eq!(ledger.len(), 26);
     for (index, row) in ledger.iter().enumerate() {
         assert_eq!(row.get::<i64, _>("version"), (index + 1) as i64);
         assert!(row.get::<bool, _>("success"));
@@ -409,7 +413,8 @@ async fn version_one_fixture_upgrades_and_preserves_ledger_checksum() -> TestRes
     assert_eq!(
         versions,
         vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26
         ]
     );
     let checksum: Vec<u8> =
@@ -2039,7 +2044,7 @@ async fn artifact_registration_migration_preserves_legacy_published_metadata() -
     .await?;
     database.pool().close().await;
     let migrated = Database::open(directory.path().join("nested/igor.db")).await?;
-    assert_eq!(migrated.schema_version().await?, 23);
+    assert_eq!(migrated.schema_version().await?, 26);
     assert!(
         !migrated
             .artifacts()
@@ -2149,7 +2154,7 @@ async fn artifact_lifecycle_migration_preserves_physical_state_and_classifies_pa
     database.pool().close().await;
 
     let upgraded = Database::open(directory.path().join("nested/igor.db")).await?;
-    assert_eq!(upgraded.schema_version().await?, 23);
+    assert_eq!(upgraded.schema_version().await?, 26);
     let first_id = artifacts[0].id;
     for (index, original) in artifacts.into_iter().enumerate() {
         let actual = upgraded
@@ -4581,6 +4586,49 @@ async fn concurrent_submissions_receive_distinct_global_order() -> TestResult {
 #[tokio::test]
 async fn cancellation_waits_for_external_writer_before_reading() -> TestResult {
     job_mutation_waits_for_external_writer(false).await
+}
+
+#[tokio::test]
+async fn project_registration_and_removal_wait_for_external_writer_before_reading() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("project-writer.db");
+    let database = Database::open_with_options(
+        &path,
+        DatabaseOptions {
+            busy_timeout: Duration::from_secs(2),
+            ..DatabaseOptions::default()
+        },
+    )
+    .await?;
+    let other = Database::open(&path).await?;
+    let project = project();
+    for remove in [false, true] {
+        let mut writer = other.pool().begin_with("BEGIN IMMEDIATE").await?;
+        // A real independent write makes a deferred reader's upgrade unsafe in WAL.
+        sqlx::query("UPDATE projects SET updated_at=updated_at")
+            .execute(&mut *writer)
+            .await?;
+        let repositories = database.clone();
+        let candidate = project.clone();
+        let task = tokio::spawn(async move {
+            if remove {
+                repositories.projects().remove(&candidate.root).await
+            } else {
+                repositories.projects().register(&candidate).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let completed_before_release = task.is_finished();
+        writer.commit().await?;
+        let result = task.await?;
+        assert!(
+            !completed_before_release,
+            "project mutation upgraded a deferred reader: {result:?}"
+        );
+        assert_eq!(result?, project);
+        assert_eq!(database.projects().get(project.id).await?.is_none(), remove);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -7150,7 +7198,7 @@ async fn superseded_artifact_migration_backfills_v16_without_losing_metadata() -
     assert_eq!(database.schema_version().await?, 16);
     database.pool().close().await;
     let upgraded = Database::open(fixture._database.path().join("nested/igor.db")).await?;
-    assert_eq!(upgraded.schema_version().await?, 23);
+    assert_eq!(upgraded.schema_version().await?, 26);
     for (original, lifecycle) in [
         (published, igor_core::ArtifactLifecycleState::Superseded),
         (retained, igor_core::ArtifactLifecycleState::Retained),

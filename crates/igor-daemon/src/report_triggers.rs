@@ -450,7 +450,11 @@ args = ["seed-two"]
             }
             let (stop, shutdown) = watch::channel(false);
             discover(&database, None, &shutdown).await?;
-            let executor = tokio::spawn(crate::reports::run(database.clone(), shutdown));
+            let executor = tokio::spawn(crate::reports::run(
+                database.clone(),
+                paths(temporary.path()),
+                shutdown,
+            ));
             time::timeout(Duration::from_secs(10), async {
                 loop {
                     let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM actions WHERE kind = 'generate_report' AND state = 'pending' AND last_error = 'report_context_not_ready' AND attempts = 0")
@@ -544,7 +548,11 @@ args = ["seed-two"]
         fs::write(&output, "# Handwritten results\nKeep these notes.\n")?;
         let (stop, shutdown) = watch::channel(false);
         discover(&database, None, &shutdown).await?;
-        let executor = tokio::spawn(crate::reports::run(database.clone(), shutdown));
+        let executor = tokio::spawn(crate::reports::run(
+            database.clone(),
+            paths(temporary.path()),
+            shutdown,
+        ));
         for expected_attempt in 1..=3 {
             time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -607,7 +615,11 @@ args = ["seed-two"]
         .map_err(|(_, error)| std::io::Error::from_raw_os_error(error as i32))?;
         let (stop, shutdown) = watch::channel(false);
         discover(&database, None, &shutdown).await?;
-        let executor = tokio::spawn(crate::reports::run(database.clone(), shutdown));
+        let executor = tokio::spawn(crate::reports::run(
+            database.clone(),
+            paths(temporary.path()),
+            shutdown,
+        ));
         time::timeout(Duration::from_secs(10), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM actions WHERE kind = 'generate_report' AND state = 'pending' AND attempts = 0 AND last_error = 'report_output_changed_or_busy'")

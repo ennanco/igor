@@ -7,7 +7,18 @@ use igor_core::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 24;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AgentCleanupStatus {
+    NotFound,
+    AlreadyRetired,
+    Deferred,
+    Attempted {
+        receipt: igor_core::AgentSessionReceipt,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +78,14 @@ pub enum Request {
     StorageStatus {
         project_id: Option<ProjectId>,
     },
+    AgentSessions {
+        project_id: Option<ProjectId>,
+        after: Option<igor_core::AgentSessionId>,
+    },
+    AgentSessionCleanup {
+        project_id: Option<ProjectId>,
+        id: igor_core::AgentSessionId,
+    },
     GcPlan {
         project_id: Option<ProjectId>,
         #[serde(default)]
@@ -102,6 +121,8 @@ pub enum Request {
         family_id: FamilyId,
         project_id: Option<ProjectId>,
         request_id: igor_core::ActionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generator: Option<igor_core::ReportGenerator>,
     },
     ReportRetry {
         family_id: FamilyId,
@@ -183,6 +204,12 @@ pub enum Response {
     Version(Version),
     DatabaseStatus(DatabaseStatus),
     StorageStatus(StorageStatus),
+    AgentSessions(igor_core::persistence::AgentSessionPage),
+    AgentSessionCleanup {
+        project_id: Option<ProjectId>,
+        id: igor_core::AgentSessionId,
+        result: AgentCleanupStatus,
+    },
     GcPlan(GcPlan),
     GcExecution(igor_core::GcExecution),
     Resources {

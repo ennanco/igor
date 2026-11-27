@@ -1205,11 +1205,13 @@ Igor prepares an isolated context directory:
 ```text
 report-context/
 |-- prompt.md
+|-- context.json
 |-- family.json
 |-- metrics.json
 |-- attempts.json
 |-- artifacts.json
-`-- previous-report.md
+|-- previous-report.md  # optional
+`-- manifest.json
 ```
 
 The agent receives normalized context rather than unrestricted database access.
@@ -1219,6 +1221,256 @@ agent does not write SQLite or the final report directly.
 `report_runs` records provider, model, prompt hash, context hash, output hash,
 status, timestamps, and error. Report generation has no timeout by default but
 can be cancelled or configured with a project-specific limit.
+
+### 16.1 Coding-Agent Adapter Boundary (M15.01)
+
+Core defines an in-memory `CodingAgentAdapter` contract with boxed `Send` futures
+so adapters can be selected through `dyn CodingAgentAdapter` by the supervisor.
+External execution lives in daemon adapters (Pi in 17.1; OpenCode API in 17.2.1).
+`AgentRequest` supplies
+action/report-run IDs, an absolute context-directory path, frozen prompt text
+and optional provider/model selection. It supplies neither a database handle/path
+nor the final report destination. The caller must prepare and verify the private
+directory; constructing a request performs no filesystem I/O and provides no OS
+sandbox. Prompt loading, private materialization and report-only projection are
+defined below in 16.2–16.4.
+
+Before OpenCode generation, the caller must durably reserve a cleanup intent for
+the stable `igor:generate_report:<report_run_id>` title. During `generate`, the
+adapter passes observed session IDs to the caller-owned `AgentSessionRecorder`:
+
+- API implementations await successful recording before submitting the prompt.
+- CLI implementations record at the first structured session-ID event, since
+  the CLI may create a session and start generation in one operation. The prior
+  title-based intent covers interruptions before an ID is recorded.
+- Recording failure stops further generation work. The sink validates backend,
+  action and run ownership, and repeated observations must be idempotent.
+- Session handles outlive the generation future/result. Separate idempotent
+  `cleanup_session` can run after failure/cancellation without the prompt or
+  context directory. A different backend must reject the handle. Pi's no-session
+  contract does not permit constructing a saved-session handle.
+
+The interface allows this lifecycle; session persistence, discovery and concrete
+cleanup remain M15.06–M15.11. Dropping a generation future must release local
+process/resources in the concrete adapter, but cannot promise cancellation or
+deletion at the remote service. Caller-owned leases, deadlines, durable recovery
+and cleanup remain independent of provider success.
+
+`AgentOutput` returns Markdown with optional observed model-service identity and
+agent version. The executable backend (`pi`/`opencode`) is distinct from the model
+provider; unreported metadata is not inferred from a requested model. Typed errors
+distinguish spawn, exit code/signal, transport, protocol, recording, cancellation,
+timeout and capture-limit failures. Request/output Debug omits prompt/Markdown
+contents. Output still requires M15.13 validation and guarded atomic publication;
+hash/provenance persistence remains M15.14. The existing deterministic execution
+path, defaults, database schema and daemon protocol are unchanged.
+
+Seven tests in `crates/igor-core/tests/agent.rs` exercise fake-adapter dispatch,
+Send/cancellation and independent cleanup handles, recording rejection, stateless
+calls and request/session identity validation. These demonstrate interface
+usability, not actual subprocess/API or durable-restart guarantees. Full concrete
+adapter contracts and opt-in provider smoke tests remain M15.18.
+
+### 16.2 Versioned Prompt Capture (M15.02)
+
+`load_report_prompt(project, report_config)` captures the configured `prompt_file`
+(default `.igor/report-prompt.md`) as a self-contained, owned `ReportPrompt` v1.
+The snapshot records project ID, project-relative path, current Git HEAD commit,
+blob object ID, exact UTF-8 text and its `sha256:` digest. SHA-1 and SHA-256 Git
+repositories are supported; the SHA-256 text checksum is independent of Git's
+object format. Serialize includes the text for later context/ledger integration;
+Debug includes identity/size only. No read-from-disk reference is needed to use
+an already captured prompt after the file or HEAD changes.
+
+The prompt is versioned independently of the experiment: it comes from the
+current project HEAD at capture time, not necessarily the generation's source
+revision. Changing/committing analysis instructions can therefore produce another
+report without rerunning experiments. Only the selected file must match both the
+committed blob and the stage-0 index. Untracked, merely staged, modified, removed
+from index and conflicted prompts are rejected, while unrelated dirty/untracked
+files do not block capture. Nested projects within a repository and linked Git
+worktrees are supported.
+
+The configured path may be relative or already resolved inside the canonical
+project root. Parent traversal, Git-metadata paths, symlink ancestors/leaves and
+nonregular files are rejected. Opening uses `O_NOFOLLOW | O_NONBLOCK`, followed by
+descriptor/path and metadata checks. Text is limited to 1 MiB, must be nonempty
+UTF-8 without NUL, and is never trimmed, interpolated or newline-normalized.
+Git clean/smudge filters are not run: worktree bytes must equal the committed raw
+blob, including any CRLF bytes. The loader rechecks file/ancestor identities,
+index and HEAD after reading; a mixed or changed capture fails for retry.
+
+Git is invoked directly with literal pathspecs, a cleared environment retaining
+only PATH plus fixed Git controls, disabled global/system configuration, object
+replacement/lazy fetching/optional locks and fsmonitor. Output is capped at 16 KiB
+per metadata operation, stderr is discarded, and errors kill/reap the child.
+`hash-object --stdin` receives only bounded prompt bytes and does not use `-w`.
+The loader does not write files, create a missing default, alter the index or
+access SQLite. It is blocking work to run outside the SQLite writer. Existing
+trusted-user filesystem/Git limits still apply; this is not an OS sandbox.
+
+This task supplies capture and provenance only. The currently executable report
+path stays deterministic and never starts requiring a prompt. Private context
+materialization/projection are described in 16.3–16.4; concrete agent execution and
+durable provenance integration remain later M15 tasks. Tests in
+`tests/report_prompt.rs` and the
+private loader test cover exact bytes, mutation after/between capture phases,
+read-only index preservation, path/type/size negatives, opaque filenames,
+repository formats, worktrees, environment isolation and killable FIFO cases.
+
+### 16.3 Private Context Materialization (M15.03)
+
+`stage_agent_report_context(base, action_id, report_run_id, context, prompt,
+previous_report)` builds a unique `report-context-<UUID>` directory under an
+existing canonical base. The base must belong to the current user and must not
+be group/other writable; ancestor symlinks and non-directories are rejected. Each
+directory is `0700`, each file is `0600`. The returned `AgentContextDirectory`
+owns the namespace and must stay alive while an adapter uses its path.
+
+The input is the supplied normalized `ReportContext` and frozen `ReportPrompt`.
+No project tree, database, artifact bytes, credentials or previous-report path is
+opened by this operation. Optional previous Markdown is supplied directly as
+text. Version/project mismatches and nonfinite typed metrics fail before staging.
+All serialization is byte-bounded before creating a directory: the aggregate of
+every output file, including the manifest, is at most 16 MiB; previous Markdown
+is independently capped at 1 MiB. Oversized data fails without truncation.
+
+Fixed files are:
+
+- `prompt.md`: exact frozen prompt bytes.
+- `context.json`: compact JSON of the report-only projection described in 16.4.
+  The raw normalized context is hashed separately and is never written here.
+- `family.json`: family/current generation, required seeds, history, repairs,
+  readiness and tool-version metadata.
+- `metrics.json`: current primary metric series, or JSON null for an unavailable
+  series; history remains separate in the normalized context.
+- `attempts.json`: projected current-generation members and attempts, preserving
+  checked source/configuration fingerprints, states and scientific metrics.
+- `artifacts.json`: projected IDs/roles/states/digests grouped by job/seed/attempt,
+  without physical paths, free-form metadata or file copies.
+- `previous-report.md`: present only when explicitly supplied, including empty
+  text as distinct from omission.
+- `manifest.json`: format v2 (after M15.04), action/run/project/family/generation
+  IDs, prompt provenance, raw source-context hash, projection version/hash and
+  every data file's size/SHA-256. It excludes its own digest; the owner exposes
+  that digest separately as `manifest_sha256`.
+
+The manifest contains neither storage path nor timestamps, so identical inputs
+and request identities produce identical bytes/hashes across unique directories.
+Data files are created exclusively through an anchored directory descriptor,
+with `NOFOLLOW`, `NONBLOCK` and `CLOEXEC`; directory handles are also close-on-exec.
+Each file, the finished directory and its parent are synced and the bundle is
+verified before returning it. There is no stable public namespace/rename to a
+shared destination; the private directory can exist during staging but is handed
+to the caller only when complete.
+
+`verify()` checks the complete entry set, ancestor/namespace identities, leaf
+identity/type/owner/mode/link count, sizes and checksums. Explicit `cleanup()`
+preflights all remaining owned files before removal, rechecks at each operation,
+and unlinks only owned bytes via descriptors, followed by empty-directory removal.
+It never recurses or adopts unknown entries. Changed/replaced/hardlinked files,
+symlinks, added entries and moved/swapped namespaces are preserved. Missing owned
+files are accepted for cleanup retry, but not for normal verification. Drop uses
+the same conservative cleanup and logs failures rather than deleting foreign data.
+Successfully written prefixes are tracked even on write errors.
+
+After directory removal, a failed parent sync leaves an in-memory sync-pending
+state: retries sync only the anchored original parent and never inspect/remove a
+new directory at the vacated path. This is process-local lifecycle support, not
+durable crash discovery or orphan adoption; a power loss may leave private staging
+evidence. No sweep or SQLite ledger change is introduced here.
+
+Ten integration tests and a private unit parent cover exact bytes/hashes, modes,
+concurrent owners, aggregate limits, optional/provisional inputs, conservative
+cleanup and namespace/ancestor replacement. An exec child checks descriptor
+closure. Fault scenarios check cleanup after first/final file staging and repeated
+sync failures after removal while preserving a new owner's directory.
+
+M15.03 initially materialized the supplied raw projection; M15.04 below narrows
+the exported content and supersedes that intermediate manifest v1. Filesystem
+privacy alone does not make arbitrary metadata safe to share. Agent invocation,
+durable session cleanup and report-run integration remain later M15 tasks; the
+deterministic execution path stays independent.
+
+### 16.4 Report-Only Agent Projection (M15.04)
+
+Every agent-facing JSON view is serialized from separate, explicit DTOs in
+`agent_projection.rs`. They do not embed raw `ReportContext`, arbitrary JSON
+values, filesystem paths or existing source/configuration/repair/artifact structs.
+Adding fields to those internal types therefore does not automatically export
+them. The allowlist retains:
+
+- Typed family/project/generation/job/attempt IDs, seed and state information;
+  generation summaries use only recognized job-state count keys. Family/job names
+  are omitted. History stays separate from current primary series, and unavailable
+  primary series stay null rather than selecting an older generation.
+- Full Git object IDs and `sha256:` fingerprints with checked syntax, plus dirty
+  flags and configuration content roles/sizes/digests. Legacy or malformed opaque
+  identity strings become unknown, not forwarded as arbitrary text. Git repository
+  URLs, roots/branches, configuration content paths and extractor programs are
+  omitted. Only a checked Igor builder version remains from tool metadata.
+- Finite indexed scalar observations and primary series, numeric v1 metric result
+  maps/classes, known document/action states and selection split/metric/value/
+  epoch information. Numeric JSON values retain integer precision; scientific
+  labels retain their exact Unicode spelling. Checkpoint paths, errors, raw
+  document extras and nonnumeric arbitrary values are not copied.
+- Artifact ID, fixed role tag, state/lifecycle, size and checked digest, without
+  physical/publication paths, metadata or custom `Other` role text. Agents cite
+  logical IDs, not a filesystem location. Repair history contains typed IDs,
+  recognized state and presence flags only, not diagnosis/patch/validation/
+  decision/worktree payloads.
+
+Scientific labels are bounded to 256 bytes and reject controls or recognizable
+credential/path content, including credential-like field names. A suspicious
+label fails the export instead of silently renaming a metric or class. Ordinary
+labels such as `token_accuracy`, `risk-adjusted-normalized-score`, Unicode class
+names, numerical observations and real Git/SHA digests remain supported.
+
+The explicitly supplied prompt and previous Markdown are opaque authored text,
+not arbitrary project files to discover/copy. Before any directory is created,
+the builder checks them for recognizable credential assignments/auth headers,
+private-key blocks, common provider-token/JWT/bot-key patterns, credential-file
+references, URI userinfo/query/fragment, host-absolute/UNC/home/parent paths and
+unexpected controls. Credential-like prompt filenames are also rejected. Benign
+public URLs without userinfo/query/fragment are allowed. Accepted bytes are never
+redacted, normalized or otherwise changed; rejection errors name only a fixed
+field category and do not echo the offending text.
+
+These checks are intentionally conservative recognition, not a proof against
+arbitrary, encoded, obfuscated or semantically private text. Scientific labels and
+deliberately supplied prompt/previous text remain caller-authorized report input.
+The structural omission of unrelated internal metadata does not depend on a
+blacklist finding a token inside it. No per-project private rules are introduced.
+
+Manifest v2 has separate `source_context_sha256`, `projection_version` (1) and
+`projected_context_sha256`. The first hashes exact raw-context JSON through a
+bounded non-file writer (at most 16 MiB); the second hashes exported `context.json`.
+The aggregate file budget remains 16 MiB, including the manifest. Thus excluded
+source changes remain traceable without disclosing their bytes, while all data
+views come from one projection. No raw-context sidecar or raw-export option exists.
+
+`AgentContextDirectory::agent_request` verifies the bundle and binds action/run,
+directory and exact prompt project/path/version/commit/blob/SHA provenance before
+constructing the adapter request. Callers must keep the owner alive. This is the
+intended staging-to-adapter seam; the low-level `AgentRequest` remains a contract,
+not an OS sandbox. Concrete adapters must still isolate their subprocess
+environment and prevent unrelated auto-loaded project inputs when introduced.
+
+M15.05 extends this seam with a frozen report-input envelope v1 in `AgentRequest`:
+`schema_version`, `report_prompt`, projected `report_context` and optional
+`previous_report`. Descriptor-relative bounded reads recheck identity/bytes against
+the owner before encoding (32 MiB total cap). The payload is omitted from Debug
+and remains unchanged if staged files change later. Low-level `AgentRequest::new`
+does not produce this private payload; Pi rejects an unbound request. The process
+adapter therefore need not reopen paths or enable file tools to obtain data.
+
+Tests poison excluded fields with sentinels and scan every generated file,
+including all duplicate views and the manifest. They independently verify source
+and projection hashes, source immutability, preserved scientific data/large integer
+counts, prompt/previous rejection before filesystem effects, safe-label cases,
+aggregate limits and request binding/tamper rejection. No external service or
+scientific experiment is invoked, and the M14 deterministic renderer still uses
+its existing internal context without this agent-specific omission policy.
 
 ## 17. Ephemeral Agent Sessions
 
@@ -1232,6 +1484,73 @@ Invoke Pi in print mode with no session persistence:
 pi --no-session -p "..."
 ```
 
+#### 17.1.1 Pi Print Adapter (M15.05)
+
+`igor_daemon::PiPrintAdapter` implements `CodingAgentAdapter` using a caller-selected
+absolute executable and `PiPrintConfig`. It is not yet wired into report generator
+selection/CLI or the supervisor's report consumer. The implementation profile was
+checked against installed Pi 1.5.2 help, CLI/JSON documentation and public package
+code; tests use local fake processes, not live inference. Unsupported flags or
+protocols fail closed rather than enabling an interactive or persistent fallback.
+
+Fixed argv selects `--print --no-session --mode json`, `--no-tools`,
+`--no-extensions`, `--no-mcp`, `--no-skills`, `--no-prompt-templates`,
+`--no-context-files`, `--no-themes`, `--no-approve` and `--offline`, with a fixed
+report-only system prompt. `--offline` suppresses startup network work, not the
+explicitly requested model inference. Optional provider/model selectors are
+literal argv values; report data and credential values are never argv items.
+The complete verified envelope arrives only on stdin, without `@file` expansion,
+shell interpolation, session resume flags or a final report destination.
+
+Pi appends cwd to its system prompt even with a custom preamble. Its working
+directory is therefore a separate private runtime namespace, by default
+`/tmp/igor-pi-<random>`, not the project or the input bundle. A caller may select
+another trusted temporary base; that runtime cwd will be visible to Pi. The base
+must be canonical and owned by the user/root, and must be non-writable by others
+or sticky (as with `/tmp`). The runtime namespace and its HOME/XDG/Pi/cache/session
+subdirectories are private. Unlike the immutable report-input bundle, this whole
+namespace is disposable engine-generated state. Root/parent identities are pinned
+with close-on-exec directory descriptors and checked before tempfile's symlink-safe
+recursive cleanup. A moved/replaced path is preserved, not adopted or traversed.
+
+The child starts with `env_clear`; only captured PATH, fixed locale/runtime paths,
+disabled startup telemetry/network controls and caller-explicit whitelisted
+provider credential variables are added. Ambient Telegram, OpenAI/cloud keys,
+SSH agents, Node injection settings, Pi configuration and user session history
+are not inherited. User auth/config files are not copied. `PiPrintConfig` has no
+Serialize implementation and Debug displays only credential variable names. This initial
+adapter supports explicit API-key/token variables, not arbitrary inherited config,
+custom environment injection or implicit access to existing OAuth account files.
+
+Stdin writing, stdout capture and stderr draining run concurrently. Stdout is
+bounded to 64 MiB, stderr to 256 KiB; stderr is counted/discarded and never reflected
+in report/error text. The JSONL parser accepts only a completed final assistant
+text report followed by `agent_settled` without abort. Unknown/missing final output,
+malformed/incomplete JSON, error/truncated/aborted stops and tool execution are
+failures. A later unfinished turn cannot reuse an earlier report. Thinking is
+excluded. Reported `responseModel` (or Pi's selected model) and provider provide
+model provenance; unreported identity/version stays unknown, never inferred from
+requested options or the session header's schema version. Markdown validation
+and publication remain M15.13; raw model output is not an experiment outcome.
+
+There is no generation deadline by default. An optional deadline returns
+`TimedOut`; dropping the future also releases the local process group. The child
+starts in its own group (`process_group(0)`), and `waitid` with `WNOWAIT` observes
+termination without releasing its PID. The adapter signals the owned group before
+reaping the leader with Tokio, including descendants holding stdout/stderr open.
+No stale PGID is signalled after reaping. Completion is polled before a coincident
+deadline. This is trusted-user process lifecycle management, not a sandbox or a
+guarantee of remote cancellation, SIGKILL recovery or escaped-process discovery.
+
+Eleven fake-process tests cover flags/private stdin, parallel pipe pressure,
+credential/config exclusion, stream limits, errors/signals, malformed/truncated
+protocol, timeout/future drop, normal pipe-holding descendants, unrelated-process
+preservation, anonymous cwd and runtime namespace replacement. The environment
+child runs only under its parent test. Core tests verify frozen input survives
+file mutation and still excludes raw metadata. No real model calls, session
+persistence acceptance, report publication or daemon restart recovery is claimed
+here; A15.01 and real-provider opt-in smoke remain pending.
+
 ### 17.2 OpenCode
 
 OpenCode currently creates a session for `opencode run`. Igor should use the
@@ -1239,7 +1558,8 @@ local OpenCode server API where practical:
 
 1. Create a session titled `igor:<action>:<id>`.
 2. Submit the prompt and capture structured output.
-3. Delete it with `DELETE /session/:id` in a cleanup block.
+3. Delete it through the selected API profile in a cleanup block (V2 uses
+   `DELETE /api/session/{sessionID}`).
 4. Persist unfinished cleanup in `agent_sessions`.
 5. Remove stale `igor:*` sessions after supervisor restart.
 
@@ -1253,7 +1573,7 @@ The session can exist temporarily while the agent runs. After a power loss it
 may remain until the supervisor restarts and performs cleanup. Igor should not
 claim stronger guarantees than this.
 
-Default policy:
+Planned default policy (configuration integration remains M15.15):
 
 ```toml
 [agents]
@@ -1265,6 +1585,517 @@ timeout = "none"
 Igor keeps its own concise action log and result even when the external session
 is deleted. Telegram credentials and unrelated secrets are never inherited by
 agent processes.
+
+#### 17.2.1 OpenCode V2 API Client And Titles (M15.06–M15.07)
+
+`OpenCodeApiAdapter` implements the shared trait with reqwest, targeting the
+published experimental V2 HTTP API, not the legacy `/session/*` protocol. Research
+used `https://opencode.ai/docs/openapi.json` (OpenAPI 3.1, surface version 0.0.1) and
+the V2 permission documentation. The API smoke passed against OpenCode 2.4.2
+with GPT-6.2 Sol via ChatGPT OAuth. OpenCode 1.19.5 failed API preflight. There
+is no automatic legacy fallback.
+
+Configuration selects the endpoint, a neutral directory on the server and a
+pre-provisioned report-only agent. The client never sends its local project or
+input-bundle directory, mounts files, starts a server, modifies server agents or
+changes global settings. It requires a trusted, appropriately isolated server
+profile: server-side provider authentication, plugins and automatic instruction
+loading remain under that server's administration. The default interactive build
+agent is not silently substituted.
+
+The workflow is:
+
+1. Validate the core-sealed report envelope and bounded selectors, read `/api/info`
+   and resolve `/api/agent/{agentID}` at the configured server location.
+2. Verify the returned location, primary/all agent identity and effective denial
+   of every tool action/resource. V2 appends built-in/global/agent rules and uses
+    last-match semantics, so the final deny-only suffix must contain `action: *`,
+    `resource: *`, `effect: deny`; later specific denies are harmless. The create
+    body requests a wildcard deny for the session, and the returned session rules
+   are checked. A later allow/ask rule is not accepted merely because some earlier
+   deny exists.
+3. `POST /api/session` with a deterministic client ID derived from report-run UUID,
+   title `igor:generate_report:<report_run_id>`, location/agent/model and opaque
+   Igor ownership metadata: profile, action/run IDs, input SHA-256, requested model
+   and observed server version. The V2 contract supports idempotent client IDs;
+   existing state must still match the full scope before it can be reused.
+4. Await `AgentSessionRecorder::record` before sending report content. Failure
+   prevents prompting. `expected_session` is a read-only prediction available for
+   the caller's pre-create intent; it does not assert remote creation/ownership.
+5. `POST /api/session/{id}/prompt` with a stable message ID, fixed report-only
+   instruction plus the sealed JSON, and empty file/agent/skill attachment arrays.
+   Verify the queued `Session.Inbox.User` acknowledgement and its payload. It is
+   not the assistant result. A previously completed matching session can be read
+   without resubmitting its prompt; a different requested model cannot adopt it.
+6. `POST /api/experimental/session/{id}/wait` must return 204. Re-read session scope
+   and outcome; failures/interruption/missing outcome cannot select an older
+   successful report.
+7. Read `/api/session/{id}/message` in bounded pages (64 messages/page, at most 8
+   pages, 64 MiB aggregate). Reject repeated cursors/IDs and foreign user/synthetic/
+   skill/shell input. Exactly one user ID and text must match the posted request,
+   without attachments. Validate finite message times and select the latest
+   assistant by creation time, then ID for ties; do not assume that server page
+   order or caller/native ID prefixes imply response order. Control prelude must
+   precede the prompt. Tool blocks are rejected in every assistant message.
+8. Return only a completed `finish: stop` final text message without error/retry;
+   reasoning/native diagnostics are not part of Markdown. Model identity is from
+   the returned message. `/api/info` describes the current server, not necessarily
+   the version which produced a cached message, so per-report engine version
+   remains unknown rather than fabricated from the control response.
+
+All requests disable redirects and ambient proxies. HTTP is restricted to
+loopback; other endpoints require HTTPS. URL userinfo/query/fragment is rejected,
+Basic authentication is optional and explicit, and Debug hides passwords and
+private endpoint paths. Response chunks and page totals are capped; HTTP failures
+expose only status, never remote error bodies, stack traces or credentials.
+Connection/control operations have finite timeouts (5/15 seconds by default);
+the whole generation deadline is optional and disabled by default. Dropping the
+future cancels local HTTP work but cannot guarantee remote cancellation.
+
+`cleanup_session` is an independent explicit operation: validate backend and
+derived ID before requests, fetch the exact session, check title/location/agent/
+metadata/input fingerprint/rules, reject parent/fork/revert state and refuse
+nonempty/incomplete descendant lists. Bounded history preflight permits only its
+own prompt (matching ID and input hash), its report agent's output and control
+records; additional human or synthetic input is preserved. Only then DELETE that
+one root, accepting 204 or an already-missing 404. Remote checks/deletion are not
+an atomic protection against concurrent same-user server edits; no global session
+sweep or title-only deletion is implemented.
+
+The low-level trait leaves lifecycle caller-owned: after success, failure, timeout
+or cancellation, the recorder retains the known handle for independent cleanup.
+A create request
+can succeed before its response/recording is acknowledged; the caller must reserve
+a durable pre-create intent before invocation (M15.09, described below). The adapter does not yet
+provide supervisor restart reconciliation, CLI selection or actual report
+publication. The managed layers below add process-local cleanup and scoped SQLite
+intents; the real-provider/durable-restart acceptances remain open.
+
+Ten mock-server tests cover the successful flow, sink ordering/refusal, identity
+and model replay, default-rule permission merging/unsafe trailing allowances,
+scope/title/metadata mismatch, ACK/wait/error/truncation cases, reordered/paged
+history, cursor loops, body limits, auth/redaction, cancellation/deadlines, foreign
+inputs and descendants. They do not contact an actual OpenCode server or provider.
+
+#### 17.2.2 Managed Session Lifecycle (M15.08)
+
+`OpenCodeApiAdapter::start_report` starts an owned report lifecycle and returns
+`OpenCodeInvocationTask`; `generate_with_cleanup` starts it and waits. The caller
+supplies owned Arc references to the immutable request and session recorder and
+must reserve its durable pre-create intent before starting (M15.09), keep Tokio
+alive and serialize lifecycles for a report-run ID. The low-level trait `generate`
+remains available for recovery and does not silently change its cache/read behavior.
+
+The owner runs generation in a child task, retaining the client, input and recorder
+through cleanup. Normal results and errors, recorder refusal/panic, generation
+timeout and explicit cancellation all reach cleanup. A panic in the child maps to
+a transport failure rather than skipping cleanup. Cancellation aborts and joins
+pending generation before cleanup; if a terminal result already exists, it is
+retained rather than overwritten with Cancelled. Cancelled watch reads release
+their Ref guard before awaiting anything else, keeping the worker Send.
+
+`OpenCodeInvocation` carries the generation Result, predicted session identity and
+an independent `OpenCodeCleanup` receipt:
+
+- `NotRequired`: this invocation never attempted creation; the predicted ID is
+  not evidence of a remote session, and no cleanup probe is issued.
+- `Removed`: a valid owned create response was confirmed and scoped deletion or
+  target absence was acknowledged.
+- `Pending { error, creation_unconfirmed }`: retain the original request/intent
+  and retry cleanup without regenerating. Cleanup error does not erase successful
+  Markdown or replace the original generation error. Unsafe scope/input changes
+  remain preserved, not treated as successful cleanup.
+
+Creation attempt/confirmation flags are in-memory observations only. If a create
+POST was issued without a valid owned acknowledgement, even a cleanup GET404 or
+successful best-effort DELETE cannot prove that a delayed remote handler will not
+create the session later. The receipt stays Pending with creation_unconfirmed.
+Tests delay both the response and the actual remote commit until after the local
+timeout/404. Durable intent is M15.09 below; stale reconciliation remains M15.10.
+
+Cleanup has its own configurable overall budget (30 seconds by default), outside
+the generation deadline. `cleanup_report_session` additionally binds the original
+input hash/requested model; matching only action/run IDs cannot delete a differently
+scoped cached run. Ownership metadata and descendant absence are rechecked after
+history preflight immediately before deletion. This is still a sequence of remote
+checks, not a server transaction/CAS against simultaneous peer edits. Scope changes,
+new descendants and foreign/human inputs result in Pending, not deletion.
+
+The task handle's wait is cancellation-safe while the handle is retained:
+
+```rust
+let mut invocation = api.start_report(request, recorder)?;
+let receipt = tokio::select! {
+    result = invocation.wait() => result?,
+    _ = shutdown.changed() => {
+        invocation.cancel();
+        invocation.wait().await?
+    }
+};
+```
+
+Dropping the whole handle/waiting wrapper signals generation cancellation and
+detaches its owner, allowing bounded cleanup to continue. Cancellation during
+cleanup does not interrupt retirement. Explicit cancel followed by wait is the
+graceful-shutdown path; runtime shutdown, SIGKILL or power loss can stop background
+work and are not recovered by this SDK layer. A dropped waiter cannot receive its
+receipt; the durable intent/outbox must remain independently recoverable.
+
+The result is currently held in memory. M15.14 must journal the result/hashes
+before session retirement when integrating the real consumer; no crash-safe output
+ledger is claimed here. After successful retirement there is no remote reply cache
+to reuse, so callers must retain/persist the receipt, not rerun generation merely
+to retry cleanup. Consumer integration stays gated on durable intent/claim fencing
+and output provenance. No SQLite/protocol migration or actual model call is added.
+
+Ten lifecycle tests in `tests/opencode/lifecycle.rs`, included by the API test
+entrypoint, add to the ten transport tests. They verify success/failure cleanup,
+recording refusal/panic, separate output/error preservation, retry without prompt
+resubmission, generation and cleanup timeouts, explicit cancellation/draining,
+waiter drop during either phase, delayed create uncertainty, stale model scope,
+retitling and descendants introduced during cleanup. A unit test checks that
+cancellation preserves already terminal results/errors.
+
+#### 17.2.3 Durable Pre-Create Intents And Resource Fencing (M15.09)
+
+SQLite migration `0024_agent_session_intents.sql` extends the existing
+`agent_sessions` table without adopting legacy rows. New managed rows have an
+immutable, checksummed scope v1, action/project/report-run linkage, original report
+lease, resource lease/purpose, creation observations, irreversible phase, retry
+availability, coded failure and idempotent finish receipt. Existing rows retain
+NULL scope/creation history and cannot be upgraded in place. The old recovery/
+repair-worktree guards remain intact; managed report intents have no recovery ID.
+
+`AgentRequest` carries an opaque report binding set only by verified staging:
+project/family/generation IDs, exact source-context SHA and prompt SHA. The
+serializable `AgentSessionScope` adds canonical endpoint, neutral server location,
+report agent, sealed-input SHA and requested model. It has no authentication,
+password or arbitrary metadata field, rejects URL userinfo/query/fragment and
+unknown JSON fields, and redacts endpoint paths in Debug. These are declared
+non-secret service identifiers; credentials must stay in the separate runtime
+configuration, not be embedded in endpoint paths or model identifiers.
+
+`AgentSessionRepository::reserve_report` reserves the writer before reading,
+validates the live parent claim/run/project/current comparable generation and
+exact persisted context against the frozen binding, and commits the row plus its
+event before acknowledging reservation. Replay of the same untouched reservation
+does not reset its lease or budget. The unique managed-run index permits only one
+physical resource lifecycle per report run, including terminal intent history.
+`start_persisted_report` performs this reservation before starting the SDK worker,
+so failed COMMIT cannot issue even a metadata request to OpenCode.
+
+The persistent recorder implements the shared optional effect/heartbeat/finish
+hooks. Transient recorders retain their no-op defaults. Managed operations use
+the journal as follows, always releasing SQLite before HTTP:
+
+1. `reserved` -> `invoking` and creation_started before CREATE. The parent report
+   lease and resource lease must both be live. This grant is one-shot.
+2. A valid owned CREATE acknowledgement is recorded as `observed` with
+   creation_confirmed before authorizing the prompt; parent and resource claims
+   are checked again. A stale claim cannot record or send more generation work.
+3. Before cleanup, durably enter `retiring` and change lease purpose to cleanup.
+   Retirement never returns to an invocation phase. A live resource owner may
+   retire its old resource even if its report action has ended; cleanup is not
+   permission to resume generation.
+4. Recheck the resource claim immediately before DELETE. Cleanup ACK is a separate
+   transaction, verifies the current unexpired token and writes its event/receipt
+   atomically. Exact repeated receipts under the just-finished claim are read-only;
+   a different receipt or a superseded claim cannot change the result.
+
+Resource heartbeats renew the session lease and, while still owned, the parent
+action/run lease. Generation heartbeat failure aborts pending HTTP generation;
+cleanup heartbeat is independent of the parent report. Cleanup claim selection
+uses independent writer transactions and can take an expired resource or an
+invocation whose parent is no longer live, but cannot steal a live cleanup claim.
+It grants cleanup only, not create/prompt. Finished/pending rows clear lease fields;
+retry eligibility and coded error persist without storing remote diagnostics.
+
+A SQLite check cannot atomically revoke an HTTP DELETE already sent. Fencing
+therefore also quarantines physical identity: when a report lease changes, a run
+with any managed intent and no prepared output is not reused. `prepare_run` closes
+the old unpublished run and allocates a fresh ReportId/session ID for generation.
+A SQL guard prevents rebinding the old run behind the repository. A prepared run
+is blocked until all its managed sessions are retired; then it can be rebound only
+to reconcile/publish its recorded output. Its immutable terminal session row still
+forbids another invocation. Thus delayed old effects can reach only the old
+resource, never a session resumed for a new generation lease.
+
+`cleanup_persisted_session` executes one already claimed cleanup from its frozen
+peer/input/model scope, without needing a local context directory or invoking a
+model. Discovery and automatic supervisor scheduling are described below. A mere GET404
+or deletion does not clear creation uncertainty: without a valid CREATE
+acknowledgement the receipt remains pending and cannot reactivate generation.
+Known creator observations can be journaled at finish even if the earlier record
+ACK failed. Scope/lease violations preserve the intent and remote data.
+
+These records describe transport resources, not successful report generation:
+they do not change renderer provenance, publish output, select a generator or
+mutate experiment outcomes. Actual agent report-run preparation/output journaling
+remains M15.14 and consumer selection remains later integration work. No password
+is written to an action/family/session specification. Protocol v22 is unchanged;
+writable database startup now migrates to SQLite v24.
+
+Ten core tests use independent connections/reopen, competing claims, true deferred
+COMMIT failures, old lease replay, immutable rows, legacy v23 migration and
+prepared-publication barriers. Four SDK tests combine the real repository with the
+mock API: committed reservations/effect states precede HTTP, failed COMMIT sends
+nothing, long generation keeps its lease and a stolen claim cannot delete/ACK
+while a new cleanup owner succeeds. The complete workspace all-features serial
+suite (247 persistence cases) passes; default tests use no actual OpenCode server
+or inference. Output retirement still requires M15.14's pre-retirement journal
+before integrating real agent generation into the report consumer.
+
+#### 17.2.4 Supervisor Cleanup Recovery (M15.10)
+
+An independent supervisor task reloads global `[agent_cleanup]` authority and
+claims at most one eligible managed intent per iteration (one-second idle gap).
+The worker-only runtime never starts this task. Each cleanup has a 60-second
+resource lease, heartbeat and a separate 30-second HTTP budget. Shutdown cancels
+the local attempt; an already sent DELETE may finish remotely, but durable scope,
+irreusable physical IDs and expired-lease replay retain the M15.09 fence.
+
+`[[agent_cleanup.opencode]]` explicitly lists canonical endpoint, username
+(default `opencode`) and optional password. Endpoints are not authorized merely
+because SQLite mentions them. A bounded allowlist (32 peers) requires HTTPS except
+for loopback HTTP; credentials, query/fragment and duplicate canonical endpoints
+are rejected in URLs. Passwords remain outside session/action specifications and
+are redacted from config/debug output. Config is reloaded between attempts; that
+snapshot authorizes the in-flight bounded operation, not later operations.
+
+The authority loader opens a non-symlink owned regular file with NOFOLLOW and
+NONBLOCK, reads at most 1MiB and checks descriptor/path identity and metadata after
+parsing. Secret-bearing cleanup config requires no group/other permission bits.
+Missing config provides an empty allowlist; invalid config defers all recovery.
+The configured file's ancestor directories remain within the trusted same-user
+boundary; this is not a sandbox or remote-identity proof.
+
+Claim filtering occurs inside the writer transaction, before LIMIT1: only listed
+endpoints or intents that never authorized CREATE are eligible. Unauthorized or
+legacy scope-less rows are untouched and cannot occupy the head of the claim
+queue. Live invocation leases remain fenced unless their parent claim is no longer
+valid. Never-started intents finish NotRequired without constructing a client or
+issuing HTTP. Other intents use exactly their frozen directory/agent/input/model
+scope and the configured endpoint credentials; recovery does not require local
+context files and never resumes a prompt or publishes output.
+
+The same strict scope/history/descendant checks precede DELETE. Removed/404 only
+retires a confirmed creation; an uncertain CREATE remains pending even after a
+successful DELETE because a late remote handler could still create it. Pending
+receipts release the claim with `retry_seconds` backoff (default60, range1–3600).
+Old owners cannot ACK/re-authorize after replacement. Configuration and recovery
+tests use private temporary files, SQLite reopening and mock HTTP, including a
+real supervisor startup after a failed delete; no actual model/server is used.
+
+### 17.3 Local OpenCode CLI Fallback (M15.11)
+
+`OpenCodeCliAdapter` implements the shared adapter boundary for an explicitly
+selected local CLI transport. Its public profile was checked against installed
+OpenCode 1.19.5 help/version metadata and that release's source:
+`packages/opencode/src/cli/cmd/{run,session}.ts`, config/managed and core flags.
+No inference or real saved session was used for validation. The invocation is
+`opencode --pure run --format json --agent igor-report --title <stable-title>`;
+optional model is a literal `provider/model` selector. There is no shell, attach,
+continue/fork, command, input-file attachment or final output path. The exact
+verified JSON envelope goes through stdin. An uncertain API generation never
+automatically falls back to this transport and repeats the prompt.
+
+The caller must supply an existing absolute canonical owned private state parent
+on persistent storage; the default empty path fails validation. A fresh 0700
+`igor-opencode-cli-*` namespace holds HOME/XDG state, explicit OPENCODE_DB and a
+0600 `intent.jsonl`. Root permissions are set at creation, independent of umask.
+Environment is cleared except PATH, fixed locale/controls and explicitly listed
+provider credentials (same whitelist as Pi). Project config, Claude instructions,
+external skills, default plugins, updates and model fetching are disabled; pure
+mode and a supplied primary report agent with deny-all permissions avoid project
+tools. The inspected Linux profile routes managed config to a private empty
+directory via its supported `OPENCODE_TEST_MANAGED_CONFIG_DIR` override. This
+is process/configuration isolation in the trusted same-user Linux boundary, not
+an OS sandbox or a claim about arbitrary OpenCode releases.
+
+Before spawning, a local intent records schema1, action/run/title and input SHA;
+the file, namespace and state parent are synced. The first structured sessionID
+is validated, appended/synced and retained in the adapter before awaiting the
+external recorder. The CLI may already have started inference when it emits its
+first event, so sink failure kills the process and preserves the local intent;
+it is not a pre-prompt acknowledgement protocol. Failure before a valid ID leaves
+the intent and isolated database in place for diagnosis. Credentials and generated
+Markdown are not written to this intent. The CLI itself can store messages in its
+private database, which remains protected and retained with the namespace.
+
+NDJSON parsing is streaming (64MiB aggregate stdout, 8MiB per line, 256KiB stderr),
+with complete newline-delimited typed events and duplicate known-key rejection.
+Only one session/message may provide the report: step_start, completed text parts
+and step_finish with reason stop, followed by EOF and exit0. Part/session/message
+IDs must agree; duplicate parts, error/tool events, extra turns, partial JSON and
+truncation fail closed. No regex or human log parsing discovers sessions. These
+events do not establish actual provider/model/version provenance, so output keeps
+those fields unknown even when a selector was requested.
+
+Concurrent bounded stdin/stdout/stderr handling prevents pipe deadlocks. The
+WNOWAIT/group-kill guard shared with Pi reserves the leader until descendant
+cleanup and reaping; timeout and dropped generation futures also stop the group.
+The adapter keeps at most32 one-shot run entries, without retaining input payloads.
+An observed handle remains usable for explicit cleanup after failure/cancellation;
+cleanup while generation is live is rejected. Session deletion runs a bounded
+`--pure session delete <literal-id>` against that invocation's private database,
+after rechecking runtime parent/root identity. No prefix sweep, unknown database
+adoption or API-scope adoption is allowed. Successful deletion appends a synced
+receipt and is idempotent within this adapter; failed deletion remains retryable.
+Namespaces/journals are retained even on drop and after successful session deletion.
+
+This is the CLI SDK transport boundary. M15.10 automatically recovers only API
+SQLite scopes. Local intent discovery, cross-process claims and restart session
+management must be integrated and tested before activating CLI selection in the
+real consumer (M15.15–M15.18). A local JSONL intent does not claim the API repository's
+lease fencing or power-loss acceptance by itself. Likewise M15.14 must journal the
+output before consumer-triggered retirement. Eight fake-process tests exercise
+streaming session retention, invalid/mixed streams, output limits, normal-exit
+descendants, timeout/drop, failed sink/delete and replaced runtime preservation.
+SQLite v24, protocol v22 and the current deterministic CLI generator are unchanged.
+
+### 17.4 Destination-Free Output Capture (M15.12)
+
+All concrete adapters already return extracted text through `AgentOutput`, rather
+than writing to the configured report path. The common core boundary
+`capture_agent_report(adapter, request, session_recorder)` now preflights a sealed
+report request before invoking the adapter and captures its completed result into
+`CapturedAgentReport`. There is no project config, destination, database, publisher
+or filesystem handle in this interface or the returned capture. It neither runs
+cleanup nor creates report/staging files. Dropping the future preserves each
+adapter's cancellation behavior and the caller's independently retained sessions.
+
+The capture consumes the raw output without copying its text and exposes only
+immutable accessors. It binds backend, action/run, project/family/generation,
+source-context/prompt hashes, exact serialized-input SHA and requested model.
+`validate_request` rejects reuse with a different binding, input or model selector;
+namespace paths are not capture identity. Observed provider/model/version are
+copied only from the transport result, never inferred from requested selectors.
+The extracted text has an independent 64MiB UTF-8 byte bound; size and output SHA
+refer to the exact original bytes. No newline conversion, trimming, fence removal,
+redaction or Markdown rewriting occurs. Empty text, NUL and incomplete Markdown
+are deliberately still representable here; acceptance belongs to M15.13, not
+capture. Capture Debug omits paths, text and provider/version payloads.
+
+`CapturedAgentReport::capture(request, backend, output)` also seals a completed
+SDK result obtained separately. This does not authenticate arbitrary supplied
+text: pairing it with the original request/backend remains the trusted caller's
+responsibility. The async entry point fixes that pairing before generation and
+returns no capture on transport failure. Neither constructor deserializes stored
+objects or claims durable provenance. M15.14 will persist output and metadata
+before any consumer-triggered retirement; the capture remains in memory meanwhile.
+Existing auto-cleanup SDK conveniences do not satisfy that future consumer gate.
+
+Three pure core tests cover exact UTF-8/CRLF/NUL preservation, unknown versus
+observed metadata, capture bounds, output-safe Debug and stale-binding rejection.
+An interface test rejects bare requests before any fake-adapter/sink invocation.
+Three transport integration tests (Pi/CLI fake processes and API mock HTTP) run
+successful and failed generations with an existing binary handwritten destination
+kept byte-identical. They check argv/environment/stdin or API request bodies/query
+for destination disclosure, retain cleanup handles and verify cleanup remains
+independent. These tests introduce no actual model calls or report publication.
+Markdown validation, consumer selection and durable output journaling remain the
+following M15 tasks; SQLite v24 and protocol v22 are unchanged.
+
+### 17.5 Agent Markdown Validation And Staging (M15.13)
+
+`validate_agent_markdown` consumes a captured report and returns a
+`ValidatedAgentReport` only after applying the report Markdown policy. It bounds
+the UTF-8 body to 1 MiB before parsing CommonMark with GFM tables, strikethrough
+and task lists. The body must include paragraph prose. Fenced code blocks must
+be top-level and explicitly closed; an entire response wrapped in a code block
+does not qualify. Raw HTML, images, reserved Igor ownership markers, disallowed
+controls and bidi formatting characters are rejected. Parsed link destinations
+must be nonempty fragments or HTTPS URLs without userinfo. This policy neither
+fetches nor verifies links, assesses scientific accuracy, nor guarantees behavior
+in Markdown renderers that interpret additional syntax. Accepted bytes are not
+normalized or rewritten; validation errors carry no input text.
+
+`stage_agent_generated_report` requires a validated capture, matching sealed
+request and generator, an enabled report and the exact ready context. It checks
+the source context hash with the same serializer used by context staging before
+touching the destination. The existing generated-file publisher adds the Igor
+ownership claim over the exact accepted body and revalidates the previous file
+before atomic replacement. Rejected content and stale bindings do not stage a
+file. A manuscript edit made after staging is preserved. The library entry point
+does not replace the live consumer's action/lease checks or M15.14's durable
+output journal. The existing deterministic path shares the staging helper.
+
+### 17.6 Durable Agent Output (M15.14)
+
+SQLite v25 records validated Markdown bytes (up to 1 MiB) and evidence once per
+report run. Evidence contains the requested and observed model separately, agent
+version when known, the report binding, and the exact input and output SHA-256.
+Read-back checks the body size/hash and report identity. Rows are immutable;
+while the claim is live, only exact replay is idempotent. The output digest covers
+the body, independently of the publication ledger's digest for the complete file.
+
+New managed OpenCode API invocations require a committed terminal outcome before
+retirement. They mark the start of output reading durably before fetching the
+successful reply, then seal the validated capture or a failure under both live
+leases before requesting cleanup. If sealing fails, the invocation returns a
+pending cleanup. On restart, an expired invocation that never started reading
+may be closed as interrupted. An expired invocation that started reading but
+lacks a sealed outcome can be reclaimed for read-only recovery. The replacement
+lease fences the old invocation. The worker checks remote ownership, the exact
+prompt ID and input digest, validates the existing reply and commits it before
+retirement. If verification or persistence fails, it records a retryable error
+and preserves the session. No new prompt is sent. Existing v24 intents keep their original
+cleanup behavior. Captured runs with a cleanup failure remain eligible for cleanup
+retry without another prompt. The report repository supports journal writes for
+Pi and private CLI results under a live report claim; consumer wiring and private
+CLI restart handling remain separate. A journal row is not publication authority.
+
+### 17.7 Project Generator Selection (M15.15)
+
+The frozen `[report].generator` selects deterministic rendering, Pi print mode,
+or managed OpenCode API generation in the supervisor. The worker-only execution
+path does not load agent settings. The supervisor's environment selects the Pi
+executable and explicit credential allowlist, or the OpenCode endpoint (matched
+to the global cleanup allowlist) and report-only directory; project config cannot
+select a program, endpoint, or credential. The exact operator variables are
+listed in README. Neither unavailable nor failed agents fall back to another
+generator. The OpenCode CLI transport is not selected by this policy.
+
+The consumer checks for a validated journaled body before invoking an agent and
+stages only a scope-checked journal readback. Existing publication ownership,
+live policy, generation and claim checks remain in effect. SQLite v26 permits
+an OpenCode run with a sealed body to move to a replacement report claim for
+publication only, even if session cleanup is still pending. The immutable
+session reservation and outcome prevent generation in that run. OpenCode actions
+with an unsettled managed session and no captured outcome defer rather than
+launch a replacement invocation. A prepared agent publication without a journal
+body is rejected instead of re-generating it. Missing backend configuration is
+a deferral; generation errors use the report retry policy independently of jobs.
+
+### 17.8 Per-Request Generator Override (M15.16)
+
+Protocol v23 accepts an optional generator on manual `report generate` and
+returns the effective generator (and the explicit override, when present) in
+generate and retry receipts. The worker freezes the effective configuration
+and the override with the request identity. Replaying the same nonce with a
+different override, including omission, conflicts. Existing action specs with
+no override remain readable, and automatic actions still follow project policy.
+
+An override replaces only the generator in live policy checks, including on
+retry; opt-in, output path, prompt path, registered project and current
+comparable generation remain enforced. SQLite stays at v26.
+
+### 17.9 Operator Session Management (M15.17)
+
+Protocol v24 gives the worker a read-only, project-scoped inventory of managed
+API session rows. A 64-row keyset page identifies Igor session and report run
+IDs, phase, cleanup state and attempts, coded failures and the output recovery
+hold. It excludes transport identity, remote session IDs and report payloads.
+Legacy rows without a managed scope and private CLI intents are outside the
+inventory.
+
+An exact-ID cleanup request goes to the supervisor. The target and optional
+project scope are checked again in the same SQLite claim used by automatic
+recovery. The request cannot bypass endpoint authority, an active lease,
+backoff, or the output journal gate. It uses the shared scoped cleanup executor;
+remote effects and acknowledgements remain fenced. Already-retired records are
+successful no-ops, and the response distinguishes deferred, missing and
+attempted cleanup. SQLite remains v26.
 
 ## 18. Retention And Garbage Collection
 
@@ -1836,7 +2667,7 @@ igor recovery show JOB_ID
 igor recovery approve RECOVERY_ID
 igor recovery reject RECOVERY_ID
 igor agents sessions
-igor agents sessions cleanup
+igor agents sessions cleanup SESSION_ID
 ```
 
 ### 20.5 Resources And Storage
@@ -1977,11 +2808,11 @@ of Igor-owned attempts does not prompt the user.
 ### 22.1 Compatibility Boundaries
 
 The local CLI/worker/supervisor wire protocol requires an exact version match
-(currently `9`); incompatible messages fail before operational dispatch. Global
+(currently `24`); incompatible messages fail before operational dispatch. Global
 and project TOML, job and family TOML, and event payloads each have their own
 explicit version (`1` in the current implementation). Readers reject an
 unsupported version rather than silently interpreting it as the current schema.
-SQLite uses numbered, checksummed SQLx migrations (currently through `0020`).
+SQLite uses numbered, checksummed SQLx migrations (currently through `0026`).
 Writable worker startup applies available migrations; `igor db check` only
 reads, and `igor db migrate` explicitly upgrades an existing database after
 integrity and foreign-key checks. Back up before upgrades. Database migration
@@ -2023,14 +2854,22 @@ Current production subprocess entry points and environment boundaries:
 | Service administration | CLI `systemctl` and `journalctl`; worker `systemctl`/`systemd-run` | Inherit the invoking CLI/worker environment to contact the user manager and display service state. They do not receive Telegram credentials from project job specifications or pass the inherited environment as the experiment unit environment. |
 | Metric extractor | `extract.rs` supervisor action | Starts with `env_clear`, passes only `PATH`, runs the frozen direct command from the private attempt directory, and supplies verified attempt log paths and IDs on stdin. Its stdout/stderr are bounded; extractor code remains trusted same-user code, not a sandbox. |
 | Repair-worktree maintenance | `repair_worktrees.rs` registration/release/cleanup | Uses `/usr/bin/git` with a cleared environment and fixed `PATH`, disables hooks, bounds output and command duration, and operates only on validated repository/worktree identities. Patch evidence is in SQLite and candidate refs are preserved before targeted removal. |
+| Report-prompt provenance | `report_prompt.rs` read-only Git | Starts with `env_clear`, retains only PATH plus fixed Git controls, disables global/system configuration, replacements, lazy fetch, optional locks and fsmonitor. Uses literal pathspecs, bounded stdout and no ambient credential variables or Git path/index overrides. No filters or write commands; prompt bytes go only to `hash-object --stdin`. |
+| Pi report adapter | `pi.rs` `PiPrintAdapter` | Cleared environment with PATH, fixed locale and private HOME/XDG/Pi paths; only explicit whitelisted provider credentials, never ambient keys or Node/Pi config. Fixed no-session/no-tools/no-discovery flags, verified frozen stdin, bounded concurrent pipes, owned process-group termination before reaping. No live inference in default tests. |
+| Local OpenCode CLI report/cleanup | `opencode_cli.rs` `OpenCodeCliAdapter` | Cleared environment with PATH, locale, fixed controls, private HOME/XDG/DB/config/managed-config paths and explicit provider credentials only. Pure mode, project/Claude/skill discovery disabled and a deny-all report agent; no attach/shared service, shell or file attachments. Verified stdin for generation, null stdin for scoped session deletion; bounded concurrent pipes and WNOWAIT/group cleanup. Private root permissions are explicitly 0700. Local intent and DB survive drop. Profile reviewed against 1.19.5; no live inference in default tests. |
 
-Telegram delivery uses an in-process HTTP client, not a shell child. Hooks,
-coding-agent subprocesses are not implemented yet and must receive their own
-environment review when introduced. This audit does not
+Telegram delivery uses an in-process HTTP client, not a shell child. The Pi,
+OpenCode API and local CLI adapters are implemented at library level; future
+hooks must receive their own environment review when introduced. This audit does not
 claim that trusted administrative helpers are isolated from the invoking
 account or that a non-sensitive variable name cannot hold a secret. Existing
 process, Docker and systemd tests exercise the experiment/container boundary;
 re-audit when new subprocess entry points are added.
+
+The OpenCode API adapter does not spawn a server. Its in-process HTTP client uses
+explicit authentication, no redirects/proxy inheritance and bounded responses;
+the selected report-only server's environment/configuration is a separate trusted
+administrative boundary (17.2.1), not an inherited worker environment.
 
 ### 22.4 Destructive Operation Audit
 
@@ -2041,6 +2880,7 @@ re-audit when new subprocess entry points are added.
 | `igor db migrate` and `igor db backup` | Migration is explicit, supports `--dry-run`, refuses to create a missing source, and checks integrity/foreign keys before and after applying checksummed migrations. Backup targets an exclusive new path; the SQLite backup API verifies the copy and refuses overwrite/source alias. Neither offers a downgrade or an implicit restore. |
 | Project deregistration, job cancellation and retry | Project removal changes registration only after checking that no queued/running jobs remain; history and files are retained and registration can be restored. Cancellation targets a specific job ID and attempts a graceful stop before escalation. Retry preserves previous attempts. These explicit state transitions do not delete research history. |
 | Worker cleanup and internal database pruning | Docker commands address a persisted container ID, systemd commands a persisted attempt-derived unit name with invocation checks, and process groups are signalled only while the recovered leader identity still matches. Missing Docker objects are treated idempotently. Resource-leases and stale Igor-managed inventory rows are pruned within scoped transactions; job, attempt and event history is not pruned. Stale socket removal checks UID/type and rechecks inode under the role lock. |
+| Local OpenCode CLI session deletion | SDK cleanup requires an exact observed backend/action/run/session handle, a stopped invocation and unchanged runtime parent/root identities. It invokes a literal session ID against that invocation's private DB only; unknown sessions and shared API scopes are rejected. Failed deletion remains retryable, successful deletion records a synced local receipt. Runtime files and journals are preserved; restart discovery/claims are required before CLI consumer activation. |
 
 Remaining limits: a process-group identity check and subsequent signal cannot
 form one atomic kernel operation; use the transient user-unit backend when

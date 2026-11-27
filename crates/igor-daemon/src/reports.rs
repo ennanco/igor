@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use igor_core::{
     ActionId, ActionRetryPolicy, Claim, Database, PersistenceError, REPORT_ACTION_VERSION,
-    ReportActionSpec, ReportConfig, ReportExecutionError, ReportPreparation,
-    ReportPublicationError,
+    ReportActionSpec, ReportConfig, ReportExecutionError, ReportGenerator, ReportPreparation,
+    ReportPublicationError, RuntimePaths,
 };
 use tokio::{sync::watch, task::JoinHandle, time};
 
@@ -11,14 +11,18 @@ const LEASE: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 
-pub(crate) async fn run(database: Database, mut shutdown: watch::Receiver<bool>) {
+pub(crate) async fn run(
+    database: Database,
+    paths: RuntimePaths,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let owner = format!("reporter:{}", std::process::id());
     loop {
         if *shutdown.borrow() {
             return;
         }
         match database.actions().claim_report(&owner, LEASE).await {
-            Ok(Some(claim)) => execute(&database, &claim, &mut shutdown).await,
+            Ok(Some(claim)) => execute(&database, &claim, &paths, &mut shutdown).await,
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "cannot claim report action"),
         }
@@ -126,6 +130,7 @@ async fn failure(database: &Database, claim: &Claim<ActionId>, error: ReportExec
 async fn execute(
     database: &Database,
     claim: &Claim<ActionId>,
+    paths: &RuntimePaths,
     shutdown: &mut watch::Receiver<bool>,
 ) {
     let work = match database.actions().claimed(claim).await {
@@ -172,8 +177,79 @@ async fn execute(
             return;
         }
     };
+    let output = if prepared.config().generator == ReportGenerator::Deterministic {
+        None
+    } else {
+        let Some(run) = prepared.run_id() else {
+            return;
+        };
+        let output = database.actions().agent_report_output(run).await;
+        let output = match output {
+            Ok(Some(output)) => output,
+            Ok(None) => {
+                let settings = paths.clone();
+                let project = prepared.project().clone();
+                let context = prepared.context().clone();
+                let config = prepared.config().clone();
+                let db = database.clone();
+                let lease = claim.clone();
+                let work = tokio::spawn(async move {
+                    crate::report_agents::generate(
+                        db, lease, settings, project, context, config, run,
+                    )
+                    .await
+                });
+                match blocking(work, database, claim, shutdown).await {
+                    Some(Ok(Ok(output))) => output,
+                    Some(Ok(Err(crate::report_agents::GenerationError::Unavailable))) => {
+                        defer(database, claim, "report_agent_unavailable").await;
+                        return;
+                    }
+                    Some(Ok(Err(crate::report_agents::GenerationError::OutputRecoveryPending))) => {
+                        defer(database, claim, "report_agent_output_recovery_pending").await;
+                        return;
+                    }
+                    Some(Ok(Err(crate::report_agents::GenerationError::Failed))) => {
+                        if let Err(error) = database
+                            .actions()
+                            .retry(
+                                claim,
+                                &ActionRetryPolicy::default().0,
+                                "report_agent_failed",
+                            )
+                            .await
+                        {
+                            tracing::warn!(%error, "cannot persist agent report failure");
+                        }
+                        return;
+                    }
+                    Some(Err(error)) => {
+                        failure(
+                            database,
+                            claim,
+                            PersistenceError::BlockingTask(error).into(),
+                        )
+                        .await;
+                        return;
+                    }
+                    None => {
+                        defer(database, claim, "report_agent_interrupted").await;
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                failure(database, claim, error.into()).await;
+                return;
+            }
+        };
+        Some(output)
+    };
     let publication = match blocking(
-        tokio::task::spawn_blocking(move || prepared.stage_and_lock()),
+        tokio::task::spawn_blocking(move || match output {
+            Some(output) => prepared.stage_journaled_and_lock(output),
+            None => prepared.stage_and_lock(),
+        }),
         database,
         claim,
         shutdown,

@@ -1,0 +1,25 @@
+-- Disposable downgrade fixtures only, applied to a current v24 test database.
+DROP TRIGGER IF EXISTS report_runs_session_rebind;
+DROP TRIGGER IF EXISTS agent_sessions_intent_preserved;
+DROP TRIGGER IF EXISTS agent_sessions_intent_identity;
+DROP TRIGGER IF EXISTS agent_sessions_intent_insert;
+DROP INDEX IF EXISTS agent_sessions_due;
+DROP INDEX IF EXISTS agent_sessions_managed_run;
+ALTER TABLE agent_sessions DROP COLUMN action_id;
+ALTER TABLE agent_sessions DROP COLUMN project_id;
+ALTER TABLE agent_sessions DROP COLUMN report_lease_id;
+ALTER TABLE agent_sessions DROP COLUMN report_lease_owner;
+ALTER TABLE agent_sessions DROP COLUMN scope_json;
+ALTER TABLE agent_sessions DROP COLUMN scope_sha256;
+ALTER TABLE agent_sessions DROP COLUMN phase;
+ALTER TABLE agent_sessions DROP COLUMN creation_started;
+ALTER TABLE agent_sessions DROP COLUMN creation_confirmed;
+ALTER TABLE agent_sessions DROP COLUMN lease_purpose;
+ALTER TABLE agent_sessions DROP COLUMN available_at;
+ALTER TABLE agent_sessions DROP COLUMN cleanup_attempts;
+ALTER TABLE agent_sessions DROP COLUMN last_error_json;
+ALTER TABLE agent_sessions DROP COLUMN last_finish_lease_id;
+ALTER TABLE agent_sessions DROP COLUMN last_finish_json;
+ALTER TABLE agent_sessions DROP COLUMN last_finish_result_json;
+ALTER TABLE agent_sessions DROP COLUMN retired_at;
+DELETE FROM _sqlx_migrations WHERE version=24;

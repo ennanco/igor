@@ -22,6 +22,7 @@ igor-core = { path = "crates/igor-core", version = "0.1.0" }
 igor-daemon = { path = "crates/igor-daemon", version = "0.1.0" }
 libc = "0.2"
 nix = { version = "0.30", features = ["fs", "process", "signal"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_path_to_error = "0.1"
@@ -36,6 +37,7 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
+url = "2.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

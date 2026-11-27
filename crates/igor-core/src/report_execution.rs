@@ -66,6 +66,51 @@ impl PreparedReport {
         &self.spec.project
     }
 
+    pub fn config(&self) -> &ReportConfig {
+        &self.spec.report
+    }
+
+    pub fn context(&self) -> &ReportContext {
+        &self.context
+    }
+
+    /// Stages only a checked immutable journal readback, with the same file
+    /// ownership checks as the deterministic path.
+    pub fn stage_journaled_and_lock(
+        self,
+        output: super::StoredAgentReportOutput,
+    ) -> Result<LockedReportPublication, ReportExecutionError> {
+        let evidence = &output.evidence;
+        let backend = match self.spec.report.generator {
+            crate::ReportGenerator::Pi => crate::AgentBackend::Pi,
+            crate::ReportGenerator::Opencode => crate::AgentBackend::Opencode,
+            crate::ReportGenerator::Deterministic => {
+                return Err(GeneratedReportError::AgentBindingMismatch.into());
+            }
+        };
+        if self.run_id != Some(evidence.report_run_id)
+            || self.action_id != evidence.action_id
+            || evidence.backend != backend
+            || evidence.binding.project_id != self.spec.project.id
+            || evidence.binding.family_id != self.spec.family_id
+            || evidence.binding.generation_id != self.spec.generation.id
+            || evidence.binding.source_context_sha256 != self.context_hash
+            || crate::agent_markdown::validate(&output.markdown).is_err()
+        {
+            return Err(GeneratedReportError::AgentBindingMismatch.into());
+        }
+        let file = crate::generated_report::stage_generated_body(
+            &self.spec.project,
+            &self.spec.report,
+            &output.markdown,
+        )?
+        .lock_verified()?;
+        Ok(LockedReportPublication {
+            prepared: self,
+            file,
+        })
+    }
+
     /// Blocking rendering/staging/hash/flock work; run outside the SQLite writer.
     pub fn stage_and_lock(self) -> Result<LockedReportPublication, ReportExecutionError> {
         if self.run_id.is_none() {
@@ -130,11 +175,17 @@ impl ActionRepository<'_> {
             .map_err(|source| db("reserve report preparation writer", source))?;
         match live_report(&mut tx, claim, live_policy).await? {
             LiveReport::Ready(mut prepared) => {
-                if prepared.spec.report.generator != crate::ReportGenerator::Deterministic {
-                    return Err(GeneratedReportError::UnsupportedGenerator {
-                        generator: prepared.spec.report.generator,
+                if prepared.spec.report.generator == crate::ReportGenerator::Opencode {
+                    let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_sessions s WHERE s.action_id=? AND s.output_journal_required=1 AND s.phase!='retired' AND NOT EXISTS(SELECT 1 FROM agent_report_outcomes o WHERE o.report_run_id=s.report_run_id AND o.outcome='captured'))")
+                        .bind(claim.record_id.to_string()).fetch_one(&mut *tx).await.map_err(|source| db("check unsettled report agent session", source))?;
+                    if blocked {
+                        finish_report_wait(&mut tx, claim, false, "report_agent_session_pending")
+                            .await?;
+                        tx.commit()
+                            .await
+                            .map_err(|source| db("defer report for agent session", source))?;
+                        return Ok(ReportPreparation::Deferred);
                     }
-                    .into());
                 }
                 prepared.run_id =
                     Some(super::report_ledger::prepare_run(&mut tx, claim, &prepared).await?);
@@ -376,6 +427,7 @@ async fn live_report(
         super::ReportOrigin::Manual { request_id } => request_id == claim.record_id,
     };
     if spec.schema_version != REPORT_ACTION_VERSION
+        || !spec.valid_generator_override()
         || spec.project.id.to_string() != row.get::<String, _>("project_id")
         || row.get::<Option<String>, _>("job_id").is_some()
         || row.get::<Option<String>, _>("attempt_id").is_some()
@@ -397,6 +449,7 @@ async fn live_report(
     if !normalized.enabled {
         return Ok(LiveReport::Cancel("report_disabled"));
     }
+    spec.apply_generator_override(&mut normalized);
     normalized.output =
         super::report_actions::normalized_path(&spec.project.root, &normalized.output)?;
     normalized.prompt_file =

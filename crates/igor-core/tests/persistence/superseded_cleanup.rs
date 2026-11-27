@@ -1387,7 +1387,7 @@ async fn superseded_cleanup_migration_v17_backfill_and_transaction_rollback() ->
     assert_replacement_blocks_retirement(database, before.id).await?;
     database.pool().close().await;
     let upgraded = Database::open(&fixture.paths.database).await?;
-    assert_eq!(upgraded.schema_version().await?, 23);
+    assert_eq!(upgraded.schema_version().await?, 26);
     assert_eq!(upgraded.artifacts().get(before.id).await?, Some(before));
     let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM superseded_cleanup_intents")
         .fetch_one(upgraded.pool())

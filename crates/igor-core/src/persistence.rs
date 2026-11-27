@@ -32,6 +32,15 @@ use crate::{
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!();
+#[path = "agent_report_journal.rs"]
+mod agent_report_journal;
+pub use agent_report_journal::{AgentReportEvidence, StoredAgentReportOutput};
+#[path = "agent_sessions.rs"]
+mod agent_sessions;
+pub use agent_sessions::{
+    AGENT_SESSION_PAGE_SIZE, AgentSessionIdentity, AgentSessionLease, AgentSessionPage,
+    AgentSessionRepository, AgentSessionSummary, StoredAgentSession,
+};
 #[path = "cleanup_evidence.rs"]
 mod cleanup_evidence;
 #[path = "failed_cleanup.rs"]
@@ -343,6 +352,10 @@ impl Database {
 
     pub fn actions(&self) -> ActionRepository<'_> {
         ActionRepository { database: self }
+    }
+    #[must_use]
+    pub fn agent_sessions(&self) -> AgentSessionRepository<'_> {
+        AgentSessionRepository { database: self }
     }
 
     pub fn deliveries(&self) -> DeliveryRepository<'_> {
@@ -1403,7 +1416,7 @@ impl ProjectRepository<'_> {
         let mut transaction = self
             .database
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|source| db("begin project registration", source))?;
         let conflict: Option<String> = sqlx::query_scalar(
@@ -1509,7 +1522,7 @@ impl ProjectRepository<'_> {
         let mut transaction = self
             .database
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|source| db("begin project removal", source))?;
         let row = sqlx::query(

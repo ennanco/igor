@@ -103,7 +103,7 @@ async fn both_roles_serve_health_version_and_database_status() -> Result<(), Box
         assert!(matches!(
             client.request(role, Request::DatabaseStatus).await?,
             Response::DatabaseStatus(status)
-                if status.role == role && status.schema_version == 23 && status.integrity == "ok"
+                if status.role == role && status.schema_version == 26 && status.integrity == "ok"
         ));
     }
     assert!(matches!(
@@ -286,6 +286,7 @@ async fn supervisor_rejects_worker_operations() -> Result<(), Box<dyn Error>> {
                 family_id: igor_core::FamilyId::new(),
                 project_id: None,
                 request_id: igor_core::ActionId::new(),
+                generator: Some(igor_core::ReportGenerator::Pi),
             },
         )
         .await

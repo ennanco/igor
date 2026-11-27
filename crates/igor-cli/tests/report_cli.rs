@@ -16,6 +16,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 #[path = "report/acceptance.rs"]
 mod acceptance;
+#[path = "report/pi.rs"]
+mod pi;
 
 fn command(home: &Path, cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_igor"));
@@ -254,7 +256,9 @@ fn report_generate_and_retry_cli_keep_requests_and_experiments_independent() -> 
             .args(["report", "generate", family_id, "--json"])
             .output()?,
     )?;
+    assert!(receipt_value.get("generator_override").is_none());
     let receipt: ReportRequestReceipt = serde_json::from_value(receipt_value)?;
+    assert_eq!(receipt.generator, igor_core::ReportGenerator::Deterministic);
     assert_eq!(receipt.state, igor_core::ActionState::Pending);
     assert_eq!(
         receipt.project_id.to_string(),
@@ -274,7 +278,14 @@ fn report_generate_and_retry_cli_keep_requests_and_experiments_independent() -> 
         "{}",
         String::from_utf8_lossy(&human.stderr)
     );
-    assert!(String::from_utf8(human.stdout)?.contains("Execution: supervisor"));
+    let stdout = String::from_utf8(human.stdout)?;
+    assert!(stdout.contains("Generator: deterministic"));
+    assert!(stdout.contains("Execution: supervisor"));
+    let invalid_retry = command(&home, &root)
+        .args(["report", "retry", family_id, "--generator", "pi"])
+        .output()?;
+    assert_eq!(invalid_retry.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid_retry.stderr).contains("--generator"));
     let other = temp.path().join("other-project");
     project(&home, &other, false)?;
     successful(
@@ -334,6 +345,7 @@ fn report_generate_and_retry_cli_keep_requests_and_experiments_independent() -> 
             family_id: receipt.family_id,
             project_id: Some(receipt.project_id),
             request_id: receipt.action_id,
+            generator: None,
         },
     ))?;
     assert_eq!(

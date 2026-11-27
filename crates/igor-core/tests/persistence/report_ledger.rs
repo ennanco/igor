@@ -6,7 +6,7 @@ use igor_core::{
 };
 use std::os::unix::fs::MetadataExt;
 
-async fn setup() -> Result<(FamilyFixture, Claim<ActionId>), Box<dyn Error>> {
+pub(super) async fn setup() -> Result<(FamilyFixture, Claim<ActionId>), Box<dyn Error>> {
     let fixture = family_fixture().await?;
     let database = &fixture.database;
     database.families().submit(&fixture.prepared).await?;
@@ -24,7 +24,7 @@ async fn setup() -> Result<(FamilyFixture, Claim<ActionId>), Box<dyn Error>> {
     Ok((fixture, claim))
 }
 
-async fn prepare(
+pub(super) async fn prepare(
     database: &Database,
     claim: &Claim<ActionId>,
 ) -> Result<PreparedReport, Box<dyn Error>> {
@@ -34,7 +34,7 @@ async fn prepare(
     }
 }
 
-async fn expire(database: &Database, claim: &Claim<ActionId>) -> TestResult {
+pub(super) async fn expire(database: &Database, claim: &Claim<ActionId>) -> TestResult {
     sqlx::query("UPDATE actions SET claim_expires_at = '2000-01-01' WHERE id = ?")
         .bind(claim.record_id.to_string())
         .execute(database.pool())
@@ -442,7 +442,7 @@ async fn report_ledger_migration_keeps_legacy_provenance_unknown_and_prevents_ad
         .bind(id.to_string()).bind(fixture.prepared.generation.identity.id.to_string()).execute(database.pool()).await?;
     database.pool().close().await;
     let upgraded = Database::open(fixture._database.path().join("nested/igor.db")).await?;
-    assert_eq!(upgraded.schema_version().await?, 23);
+    assert_eq!(upgraded.schema_version().await?, 26);
     let legacy = upgraded.actions().report_run(id).await?.ok_or("legacy")?;
     assert_eq!(legacy.context_hash, "old-context");
     assert_eq!(legacy.output_hash.as_deref(), Some("old-output"));

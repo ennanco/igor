@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use igor_core::{
     AttemptMetrics, CommandSpec, ConfigOverrides, Database, DatabaseOptions, EffectiveConfig,
     Environment, EnvironmentPolicy, FamilyDetail, FamilyId, HostConfigUpdate, IntegrityCheck,
@@ -83,6 +83,11 @@ impl From<PathArgs> for ConfigOverrides {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect or clean managed coding-agent sessions.
+    Agents {
+        #[command(subcommand)]
+        command: AgentsCommand,
+    },
     /// Execute a confirmed bounded retention plan, or preview it.
     Gc {
         #[arg(long)]
@@ -480,6 +485,9 @@ enum ReportCommand {
     /// Queue a report for the current comparable generation; the supervisor publishes it.
     Generate {
         family_id: FamilyId,
+        /// Override the project's report generator for this request.
+        #[arg(long, value_enum)]
+        generator: Option<ReportGeneratorArg>,
         #[arg(long)]
         json: bool,
     },
@@ -489,6 +497,47 @@ enum ReportCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentsCommand {
+    /// List managed sessions, optionally scoped to the selected project.
+    Sessions {
+        #[arg(long)]
+        json: bool,
+        /// Continue the listing after this managed session ID.
+        #[arg(long)]
+        after: Option<igor_core::AgentSessionId>,
+        #[command(subcommand)]
+        command: Option<SessionCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    /// Attempt cleanup of one managed session by its Igor ID.
+    Cleanup {
+        id: igor_core::AgentSessionId,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReportGeneratorArg {
+    Deterministic,
+    Opencode,
+    Pi,
+}
+
+impl From<ReportGeneratorArg> for igor_core::ReportGenerator {
+    fn from(generator: ReportGeneratorArg) -> Self {
+        match generator {
+            ReportGeneratorArg::Deterministic => Self::Deterministic,
+            ReportGeneratorArg::Opencode => Self::Opencode,
+            ReportGeneratorArg::Pi => Self::Pi,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -846,10 +895,114 @@ async fn run() -> anyhow::Result<()> {
                 family_supersede(&effective, &cwd, family_id, &file, json).await?;
             }
         },
+        Command::Agents {
+            command:
+                AgentsCommand::Sessions {
+                    command,
+                    json,
+                    after,
+                },
+        } => {
+            let effective = effective_config(&overrides, &cwd)?;
+            let client = Client::new(&effective.paths);
+            let selected = selected_registered_project(&client, &effective).await?;
+            if effective.project.is_some() && selected.is_none() {
+                anyhow::bail!("current project is not registered; run `igor project add .`");
+            }
+            let project_id = selected.map(|project| project.id);
+            if let Some(SessionCommand::Cleanup {
+                id,
+                json: cleanup_json,
+            }) = command
+            {
+                if after.is_some() {
+                    anyhow::bail!("--after applies only to session listing");
+                }
+                let response = client
+                    .request(
+                        DaemonRole::Supervisor,
+                        Request::AgentSessionCleanup { project_id, id },
+                    )
+                    .await?;
+                let Response::AgentSessionCleanup { result, .. } = response else {
+                    anyhow::bail!("unexpected agent cleanup response");
+                };
+                use igor_daemon::AgentCleanupStatus;
+                let (message, complete) = match &result {
+                    AgentCleanupStatus::NotFound => ("Managed session not found", false),
+                    AgentCleanupStatus::AlreadyRetired => ("Session already retired", true),
+                    AgentCleanupStatus::Deferred => {
+                        ("Session is not eligible for cleanup yet", false)
+                    }
+                    AgentCleanupStatus::Attempted { receipt } => match &receipt.disposition {
+                        igor_core::AgentSessionDisposition::NotRequired => {
+                            ("No remote cleanup required", true)
+                        }
+                        igor_core::AgentSessionDisposition::Removed => ("Session cleaned up", true),
+                        igor_core::AgentSessionDisposition::Pending { .. } => {
+                            ("Session cleanup remains pending", false)
+                        }
+                    },
+                };
+                if json || cleanup_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &serde_json::json!({"id": id, "project_id": project_id, "result": result})
+                        )?
+                    );
+                } else {
+                    println!("{id}: {message}");
+                }
+                if !complete {
+                    anyhow::bail!("{message}");
+                }
+            } else {
+                let response = client
+                    .request(
+                        DaemonRole::Worker,
+                        Request::AgentSessions { project_id, after },
+                    )
+                    .await?;
+                let Response::AgentSessions(page) = response else {
+                    anyhow::bail!("unexpected agent sessions response");
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&page)?);
+                } else {
+                    if page.sessions.is_empty() {
+                        println!("No managed sessions");
+                    }
+                    for row in &page.sessions {
+                        println!(
+                            "{}  project={}  report={}  phase={}  cleanup={}  attempts={}{}",
+                            row.id,
+                            row.project_id,
+                            row.report_run_id,
+                            row.phase,
+                            row.cleanup_state,
+                            row.cleanup_attempts,
+                            if row.output_recovery_required {
+                                "  output recovery required"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    if let Some(id) = page.next_after {
+                        println!("Next page: igor agents sessions --after {id}");
+                    }
+                }
+            }
+        }
         Command::Report { command } => {
-            let (family_id, json, retry) = match command {
-                ReportCommand::Generate { family_id, json } => (family_id, json, false),
-                ReportCommand::Retry { family_id, json } => (family_id, json, true),
+            let (family_id, json, retry, generator) = match command {
+                ReportCommand::Generate {
+                    family_id,
+                    json,
+                    generator,
+                } => (family_id, json, false, generator.map(Into::into)),
+                ReportCommand::Retry { family_id, json } => (family_id, json, true, None),
             };
             let effective = effective_config(&overrides, &cwd)?;
             let client = Client::new(&effective.paths);
@@ -870,6 +1023,7 @@ async fn run() -> anyhow::Result<()> {
                     family_id,
                     project_id,
                     request_id,
+                    generator,
                 }
             };
             let response = client.request(DaemonRole::Worker, request).await?;
@@ -903,8 +1057,13 @@ async fn run() -> anyhow::Result<()> {
                     receipt.generation.number,
                     receipt.generation.id
                 );
+                let generator = match receipt.generator {
+                    igor_core::ReportGenerator::Deterministic => "deterministic",
+                    igor_core::ReportGenerator::Opencode => "opencode",
+                    igor_core::ReportGenerator::Pi => "pi",
+                };
                 println!(
-                    "State: {}\nOutput: {}\nExecution: supervisor",
+                    "State: {}\nOutput: {}\nGenerator: {generator}\nExecution: supervisor",
                     receipt.state.as_str(),
                     receipt.output.display()
                 );

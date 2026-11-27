@@ -12,7 +12,16 @@ const LEASE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(200);
 
 pub async fn run(database: Database, paths: RuntimePaths, mut shutdown: watch::Receiver<bool>) {
-    let reports = tokio::spawn(crate::reports::run(database.clone(), shutdown.clone()));
+    let agent_cleanup = tokio::spawn(crate::agent_session_recovery::run(
+        database.clone(),
+        paths.clone(),
+        shutdown.clone(),
+    ));
+    let reports = tokio::spawn(crate::reports::run(
+        database.clone(),
+        paths.clone(),
+        shutdown.clone(),
+    ));
     let report_triggers = tokio::spawn(crate::report_triggers::run(
         database.clone(),
         shutdown.clone(),
@@ -53,6 +62,9 @@ pub async fn run(database: Database, paths: RuntimePaths, mut shutdown: watch::R
         shutdown.clone(),
     ));
     run_notifications(database, paths, &mut shutdown).await;
+    if let Err(error) = agent_cleanup.await {
+        tracing::error!(%error, "agent session recovery task failed");
+    }
     if let Err(error) = reports.await {
         tracing::error!(%error, "report executor task failed");
     }

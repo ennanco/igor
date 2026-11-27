@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use igor_core::{AttemptId, AttemptMetrics, JobId};
+use igor_core::{AttemptId, AttemptMetrics, JobId, ReportGenerator};
 use igor_daemon::{
     DaemonRole, PROTOCOL_VERSION, ProtocolError, ProtocolErrorKind, Request, RequestEnvelope,
     Response, ResponseEnvelope, Version,
@@ -35,11 +35,13 @@ fn report_retry_wire_receipt_binds_new_nonce_to_existing_action() -> Result<(), 
             },
             output: "/fixture/RESULTS.md".into(),
             state: igor_core::ActionState::Pending,
+            generator: ReportGenerator::Deterministic,
+            generator_override: None,
         },
     };
     let response = ResponseEnvelope::success(Response::ReportRetried(receipt));
     let json = serde_json::to_value(&response)?;
-    assert_eq!(json["protocol_version"], 22);
+    assert_eq!(json["protocol_version"], PROTOCOL_VERSION);
     assert_eq!(json["response"]["request_id"], request_id.to_string());
     assert_eq!(json["response"]["action_id"], action_id.to_string());
     assert_eq!(serde_json::from_value::<ResponseEnvelope>(json)?, response);
@@ -55,11 +57,13 @@ fn manual_report_request_and_receipt_round_trip_with_current_protocol() -> Resul
         family_id,
         project_id: None,
         request_id,
+        generator: Some(ReportGenerator::Pi),
     });
     let value = serde_json::to_value(&request)?;
-    assert_eq!(value["protocol_version"], 22);
+    assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
     assert_eq!(value["request"]["type"], "report_generate");
     assert_eq!(value["request"]["request_id"], request_id.to_string());
+    assert_eq!(value["request"]["generator"], "pi");
     assert_eq!(serde_json::from_value::<RequestEnvelope>(value)?, request);
     let receipt = igor_core::ReportRequestReceipt {
         action_id: request_id,
@@ -73,11 +77,15 @@ fn manual_report_request_and_receipt_round_trip_with_current_protocol() -> Resul
         },
         output: "/fixture/RESULTS.md".into(),
         state: igor_core::ActionState::Pending,
+        generator: ReportGenerator::Pi,
+        generator_override: Some(ReportGenerator::Pi),
     };
     let response = ResponseEnvelope::success(Response::ReportRequested(receipt));
     let value = serde_json::to_value(&response)?;
     assert_eq!(value["response"]["type"], "report_requested");
     assert_eq!(value["response"]["state"], "pending");
+    assert_eq!(value["response"]["generator"], "pi");
+    assert_eq!(value["response"]["generator_override"], "pi");
     assert_eq!(serde_json::from_value::<ResponseEnvelope>(value)?, response);
     Ok(())
 }
@@ -118,13 +126,13 @@ async fn storage_inventory_round_trips_with_explicit_unmeasured_bytes() -> Resul
     let gc = ResponseEnvelope::success(Response::GcPlan(database.gc_plan(None, &paths).await?));
     let encoded = serde_json::to_value(&gc)?;
     assert_eq!(encoded["response"]["type"], "gc_plan");
-    assert_eq!(encoded["protocol_version"], 22);
+    assert_eq!(encoded["protocol_version"], PROTOCOL_VERSION);
     assert_eq!(serde_json::from_value::<ResponseEnvelope>(encoded)?, gc);
     let response = ResponseEnvelope::success(Response::StorageStatus(
         database.storage_status(None).await?,
     ));
     let encoded = serde_json::to_value(&response)?;
-    assert_eq!(encoded["protocol_version"], 22);
+    assert_eq!(encoded["protocol_version"], PROTOCOL_VERSION);
     assert_eq!(encoded["response"]["type"], "storage_status");
     assert!(encoded["response"]["actual_disk_footprint"].is_null());
     assert_eq!(encoded["response"]["pending_log_preparations"]["count"], 0);
@@ -141,7 +149,7 @@ async fn storage_inventory_round_trips_with_explicit_unmeasured_bytes() -> Resul
 
 #[test]
 fn gc_execution_wire_contract_round_trips_with_structured_outcomes() -> Result<(), Box<dyn Error>> {
-    assert_eq!(PROTOCOL_VERSION, 22);
+    assert_eq!(PROTOCOL_VERSION, 24);
     let request = RequestEnvelope::new(Request::GcExecute {
         project_id: None,
         failed_only: true,

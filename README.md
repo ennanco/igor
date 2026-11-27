@@ -43,11 +43,156 @@ Jobs can run with the worker alone. Metric extraction, Markdown reports,
 coding-agent integrations and Telegram are optional and configured independently:
 
 - Omit `[results]` to run without a metric extractor.
-- Reports are disabled by default (`[report] enabled = false`). The available
-  default generator is deterministic. Optional OpenCode/Pi integrations are
-  planned for Milestone 15; explicit unsupported generators do not silently fall
-  back to deterministic output.
+- Reports are disabled by default (`[report] enabled = false`). The default
+  generator is deterministic. Projects can opt into `pi` or `opencode`; an
+  unavailable agent never silently falls back to deterministic output.
 - Omit Telegram credentials to run without Telegram delivery.
+
+Milestone 15 adds the shared coding-agent adapter interface, versioned prompt
+capture and private report-only context materialization. The supervisor uses Pi
+print-mode or the OpenCode V2 API; a local OpenCode CLI adapter is also available
+through the Rust library.
+Select a generator in the registered project's `.igor/project.toml`:
+
+```toml
+[report]
+enabled = true
+generator = "pi" # or "deterministic" or "opencode"
+```
+
+Set backend options in the **supervisor process environment**:
+
+| Generator | Operator settings |
+| --- | --- |
+| `deterministic` | None. |
+| `pi` | `IGOR_REPORT_PI_PROGRAM` is the absolute Pi executable path. `IGOR_REPORT_PI_CREDENTIALS` optionally lists comma-separated supported provider credential variable names to forward. Their values stay outside project configuration. |
+| `opencode` | `IGOR_REPORT_OPENCODE_ENDPOINT` must exactly match a canonical peer endpoint in the allowlist below, including its trailing slash. `IGOR_REPORT_OPENCODE_DIRECTORY` sets the absolute report-only server directory; the server must provide the `igor-report` agent with deny-all tool permissions. |
+
+`IGOR_REPORT_MODEL=provider/model` optionally sets the requested model for either
+agent backend. Generation has a five-minute deadline. Already journaled outputs
+can be published after restart without invoking the backend again. A project
+policy change cancels obsolete queued requests; submit a new request after
+changing the generator for requests that follow the project default.
+
+OpenCode cleanup recovery uses an explicit allowlist in the global user
+`config.toml`. Endpoints and credentials are never inferred from session records:
+
+```toml
+[agent_cleanup]
+retry_seconds = 60
+
+[[agent_cleanup.opencode]]
+endpoint = "http://127.0.0.1:4096/"
+username = "opencode"
+# password = "..." # optional; secret-bearing config must have mode 0600
+```
+
+The supervisor reloads this bounded configuration between cleanup attempts and
+recovers one eligible intent at a time. HTTPS is required except for loopback
+HTTP. Missing peers leave their sessions pending; intents that never authorized
+creation can be closed locally without network access. Recovery validates the
+recorded session scope before deletion and never repeats report generation.
+Unconfirmed creation stays pending even after a 404. Worker-only execution does
+not load this recovery configuration or require an OpenCode server.
+
+```bash
+igor agents sessions --json
+igor agents sessions --after SESSION_ID
+igor agents sessions cleanup SESSION_ID --json
+```
+
+The worker lists up to 64 managed session records per page, scoped to the
+selected project when applicable. Use the returned `next_after` cursor for
+another page. Listing does not contact OpenCode or expose remote session IDs,
+endpoints, credentials, or report bodies. Cleanup runs on the supervisor and
+targets one Igor session ID. It respects active leases, retry delays, endpoint
+authorization, and the output journal fence. Unknown and deferred targets and
+pending cleanup return a nonzero exit code; a retired session is a successful
+no-op. For a session marked `output_recovery_required`, cleanup first attempts
+to verify and journal the existing reply. An unverifiable reply leaves the
+session pending.
+
+The library's explicit OpenCode CLI fallback targets the 1.19.5 JSON event profile
+(`--pure run --format json`). It reads the session ID from structured events while
+the process runs, passes the verified report envelope through stdin and uses a
+separate private HOME/XDG/database for each invocation. Callers must supply an
+existing owned private state directory on persistent storage; the adapter syncs a
+local intent before spawning and preserves it on failure/drop, even if no session
+ID was emitted. Cleanup deletes only the recorded session in that same isolated
+runtime. These local intents are retained for session-management integration;
+the automatic recovery configuration above currently handles API intents only.
+The CLI fallback is an explicit SDK choice, never an automatic retry after an
+uncertain API request. Project `generator = "opencode"` selects the API;
+local CLI intent restart management is outside the managed API path.
+
+For agent reports, the core loader captures the configured
+`report.prompt_file` (default `.igor/report-prompt.md`) with exact text, SHA-256
+and Git commit/blob provenance. Commit the prompt before use: its worktree bytes
+and index must match HEAD. Other dirty files do not block loading. Prompt
+revisions are independent of experiment revisions, so improving report
+instructions does not require repeating experiments. The prompt must be a regular
+non-symlink file inside the project, nonempty UTF-8 without NUL and at most 1 MiB.
+Bytes are preserved without newline conversion or Git filters; the deterministic
+generator still does not load or require a prompt.
+
+The core context-directory builder stages fixed-name JSON/Markdown inputs in a
+unique private directory with a checksum manifest, bounded sizes and conservative
+ownership-based cleanup. Every view uses a report-only projection: typed IDs,
+states, numeric metrics/classes/selection and artifact references. Repository
+URLs, local paths, command/environment data, raw errors, artifact metadata and
+repair payloads are excluded. The raw internal context stays private; its hash
+and the exported projection hash are recorded separately in manifest v2.
+
+The builder does not copy the project tree or artifact files. Supplied prompt and
+previous-report text is rejected on recognizable credentials, credential-file
+references or host paths rather than silently rewritten. This is a conservative
+guard, not a general secret detector: deliberately supplied scientific labels and
+free text must still be appropriate to share, including any encoded/private
+content not recognizable by those checks.
+
+`capture_agent_report` provides a common SDK capture boundary for all three
+transports. It returns an immutable `CapturedAgentReport` bound to the frozen
+request's action/run, report context, prompt, exact input and requested model.
+Extracted text is preserved byte-for-byte in memory (up to 64 MiB), with its byte
+length and SHA-256; observed model/version remain separate and unknown when not
+reported. The capture API accepts no publication destination, writes no report
+file and leaves session cleanup explicit. Before staging, `validate_agent_markdown`
+requires prose and applies a 1 MiB publication limit. It rejects raw HTML, images,
+unsafe link destinations and unclosed code fences, preserving accepted bytes.
+Agent staging checks the frozen request and ready context and uses the existing
+atomic publisher, which preserves handwritten or edited files. Durable output
+journaling stores the validated body and provenance in SQLite. Managed OpenCode
+API cleanup waits for a committed outcome. If output reading began but the
+outcome could not be committed, the supervisor re-reads the existing response
+without prompting again. It preserves the session if it cannot verify or journal
+the reply.
+
+The Pi adapter accepts only a verified, frozen report-input envelope, uses
+`--print --no-session --mode json`, disables tools and automatic project inputs,
+and receives provider credentials only through explicit configuration. It runs
+with private HOME/XDG/Pi state and an anonymous temporary cwd (Pi includes cwd in
+its system prompt). Its output/cancellation contract is tested with fake processes;
+real-model smoke tests are opt-in. The Pi CLI profile was checked against 1.5.2
+and the real smoke passed on 1.6.1; incompatible flags/protocols fail rather than
+silently relaxing it.
+
+The OpenCode API adapter uses the published V2 `/api/*` interface with a configured
+neutral server location and report-only agent. It creates a named Igor session,
+records its ID through the caller's sink before sending the verified input, waits
+for completion and checks bounded message history against the exact request.
+Effective permissions require a global deny in the final deny-only suffix; earlier default rules are
+allowed before it. It does not launch/reconfigure a server or silently use a
+personal interactive agent. Its managed entry point automatically attempts scoped
+session cleanup after generation or failure, with a separate cleanup budget and
+receipt. Failed cleanup preserves the report/error and the handle for retry;
+cancel/wait supports graceful shutdown, and waiter drop leaves cleanup running
+while Tokio is alive. The persisted entry point now commits a scoped SQLite
+cleanup intent before any API request, with one-shot invocation, heartbeats and
+claim-fenced retirement. A new generation lease uses a new session identity so a
+delayed old delete cannot remove the new run. Unconfirmed creation remains pending
+for reconciliation. API cleanup recovery runs independently in the supervisor.
+See [agent contract and smoke tests](crates/igor-daemon/tests/AGENT-SMOKE.md)
+for local fixtures and explicit opt-in commands for real Pi and OpenCode.
 
 The core report context selects the current family generation in one SQLite
 snapshot and separates historical generations and retries from primary metric
@@ -97,6 +242,7 @@ Request a report for a family's current comparable generation:
 
 ```bash
 igor report generate FAMILY_ID
+igor report generate FAMILY_ID --generator pi
 igor report generate FAMILY_ID --json
 igor --project /path/to/project report generate FAMILY_ID --json
 ```
@@ -115,7 +261,12 @@ request without rerunning jobs or resetting an earlier action's retry budget.
 Protocol-level retries with the same request UUID acknowledge the original
 request without re-enqueueing, even if its generation/policy subsequently changed.
 Publication still checks the live policy and protects handwritten/edited files.
-The report RPC uses protocol v22; use matching CLI, worker and supervisor builds.
+`--generator deterministic|opencode|pi` overrides the project default for that
+request only. Reports must still be enabled and the generation must be comparable.
+`report retry` retains the original selection; JSON receipts include the effective
+`generator` and, when explicit, `generator_override`.
+
+Use matching CLI, worker and supervisor builds (wire protocol v24).
 
 ### Retry A Failed Report
 
@@ -155,8 +306,10 @@ superseded runs keep their original evidence; legacy runs with no recorded conte
 retain unknown provenance. Core read-only APIs `report_run` and `report_runs`
 expose this history and verify context checksums.
 
-The wire protocol remains v22; use updated matching CLI/worker/supervisor builds
-with the v23 database. Old migration checksums are unchanged.
+The wire protocol is v24; use updated matching CLI/worker/supervisor builds
+with the current v26 database (the report ledger was introduced in v23). Old
+migration checksums are unchanged; v24 adds durable agent-session intents without
+requiring an agent for deterministic reports or worker-only jobs.
 
 A minimal project configuration is simply `schema_version = 1`. `igor init`
 includes optional configuration examples, with reports disabled. The supervisor

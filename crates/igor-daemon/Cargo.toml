@@ -14,13 +14,14 @@ igor-core.workspace = true
 nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

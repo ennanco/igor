@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt, fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
@@ -132,6 +132,94 @@ pub struct TelegramConfig {
     pub api_base: Option<String>,
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenCodeCleanupPeer {
+    pub endpoint: String,
+    #[serde(default = "cleanup_username")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<SecretString>,
+}
+fn cleanup_username() -> String {
+    "opencode".into()
+}
+impl fmt::Debug for OpenCodeCleanupPeer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenCodeCleanupPeer")
+            .field("endpoint", &"<configured>")
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentCleanupConfig {
+    pub opencode: Vec<OpenCodeCleanupPeer>,
+    pub retry_seconds: u64,
+}
+impl Default for AgentCleanupConfig {
+    fn default() -> Self {
+        Self {
+            opencode: Vec::new(),
+            retry_seconds: 60,
+        }
+    }
+}
+impl AgentCleanupConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn normalize(&mut self) -> Result<(), &'static str> {
+        if self.opencode.len() > 32 || !(1..=3600).contains(&self.retry_seconds) {
+            return Err("invalid agent cleanup limits");
+        }
+        let mut endpoints = BTreeSet::new();
+        for peer in &mut self.opencode {
+            if peer.endpoint.len() > 8192 {
+                return Err("invalid agent cleanup endpoint");
+            }
+            let mut url =
+                url::Url::parse(&peer.endpoint).map_err(|_| "invalid agent cleanup endpoint")?;
+            let loopback = url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            });
+            if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || peer.username.is_empty()
+                || peer.username.len() > 128
+                || peer.username.contains(':')
+                || peer.username.chars().any(char::is_control)
+                || peer.password.as_ref().is_some_and(|value| {
+                    value.expose().is_empty()
+                        || value.expose().len() > 16384
+                        || value.expose().chars().any(char::is_control)
+                })
+            {
+                return Err("invalid agent cleanup peer configuration");
+            }
+            if !url.path().ends_with('/') {
+                url.set_path(&format!("{}/", url.path()));
+            }
+            peer.endpoint = url.to_string();
+            if !endpoints.insert(peer.endpoint.clone()) {
+                return Err("duplicate agent cleanup endpoint");
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TelegramConfig {
     pub fn credentials(&self) -> Option<(&str, &str)> {
         let token = self.bot_token.as_ref()?.expose();
@@ -183,6 +271,8 @@ pub struct GlobalConfig {
     pub host: HostConfig,
     #[serde(default)]
     pub telegram: TelegramConfig,
+    #[serde(default, skip_serializing_if = "AgentCleanupConfig::is_default")]
+    pub agent_cleanup: AgentCleanupConfig,
 }
 
 impl Default for GlobalConfig {
@@ -192,6 +282,7 @@ impl Default for GlobalConfig {
             paths: GlobalPathConfig::default(),
             host: HostConfig::default(),
             telegram: TelegramConfig::default(),
+            agent_cleanup: AgentCleanupConfig::default(),
         }
     }
 }
@@ -331,7 +422,11 @@ pub fn load_global_config(path: &Path) -> Result<GlobalConfig, ConfigError> {
 
 fn parse_global_config(path: &Path, input: &str) -> Result<GlobalConfig, ConfigError> {
     check_version(path, input, GLOBAL_CONFIG_VERSION)?;
-    let config: GlobalConfig = parse_toml(path, input)?;
+    let mut config: GlobalConfig = parse_toml(path, input)?;
+    config
+        .agent_cleanup
+        .normalize()
+        .map_err(|reason| invalid_field(path, "agent_cleanup", reason))?;
     if config.host.cpu_threads == Some(0) {
         return Err(invalid_field(path, "host.cpu_threads", "must be positive"));
     }
@@ -361,6 +456,84 @@ fn parse_global_config(path: &Path, input: &str) -> Result<GlobalConfig, ConfigE
         "names",
     )?;
     Ok(config)
+}
+
+/// Bounded/nonblocking supervisor authority read. Missing config disables peers;
+/// secret-bearing cleanup config must be private. Call from a blocking task.
+pub fn load_agent_cleanup_config(path: &Path) -> Result<AgentCleanupConfig, ConfigError> {
+    let read_error = |source| ConfigError::Read {
+        path: path.into(),
+        source,
+    };
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AgentCleanupConfig::default());
+        }
+        Err(error) => return Err(read_error(error)),
+    };
+    let before = file.metadata().map_err(read_error)?;
+    let owner = fs::metadata("/proc/self").map_err(read_error)?.uid();
+    if !before.is_file() || before.uid() != owner || before.len() > 1024 * 1024 {
+        return Err(invalid_field(
+            path,
+            "agent_cleanup",
+            "expected an owned regular bounded config file",
+        ));
+    }
+    let mut input = String::new();
+    (&mut file)
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut input)
+        .map_err(read_error)?;
+    if input.len() > 1024 * 1024 {
+        return Err(invalid_field(
+            path,
+            "agent_cleanup",
+            "configuration is oversized",
+        ));
+    }
+    let config = parse_global_config(path, &input)?;
+    if config
+        .agent_cleanup
+        .opencode
+        .iter()
+        .any(|peer| peer.password.is_some())
+        && before.mode() & 0o077 != 0
+    {
+        return Err(invalid_field(
+            path,
+            "agent_cleanup",
+            "credential configuration must have private permissions",
+        ));
+    }
+    let after = file.metadata().map_err(read_error)?;
+    let named = fs::symlink_metadata(path).map_err(read_error)?;
+    let stamp = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.uid(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if !named.is_file() || stamp(&before) != stamp(&after) || stamp(&after) != stamp(&named) {
+        return Err(invalid_field(
+            path,
+            "agent_cleanup",
+            "configuration changed while loading",
+        ));
+    }
+    Ok(config.agent_cleanup)
 }
 
 fn validate_telegram_credentials(path: &Path, token: &str, chat: &str) -> Result<(), ConfigError> {

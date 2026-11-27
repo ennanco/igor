@@ -18,6 +18,57 @@ fn environment(home: &Path, values: &[(&str, &Path)]) -> Environment {
     )
 }
 
+#[test]
+fn cleanup_authority_is_bounded_private_and_redacted() -> Result<(), Box<dyn Error>> {
+    use igor_core::{AgentCleanupConfig, load_agent_cleanup_config};
+    use std::os::unix::fs::symlink;
+    let temporary = TempDir::new()?;
+    let path = temporary.path().join("config.toml");
+    assert_eq!(
+        load_agent_cleanup_config(&path)?,
+        AgentCleanupConfig::default()
+    );
+    let input = "schema_version=1\n[agent_cleanup]\nretry_seconds=7\n[[agent_cleanup.opencode]]\nendpoint='http://127.0.0.1:4096/private'\npassword='EXAMPLE_CLEANUP_SECRET'\n";
+    fs::write(&path, input)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(load_agent_cleanup_config(&path).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let config = load_agent_cleanup_config(&path)?;
+    assert_eq!(config.retry_seconds, 7);
+    assert_eq!(
+        config.opencode[0].endpoint,
+        "http://127.0.0.1:4096/private/"
+    );
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("EXAMPLE_CLEANUP_SECRET"));
+    assert!(!debug.contains("/private"));
+    let alias = temporary.path().join("alias");
+    symlink(&path, &alias)?;
+    assert!(load_agent_cleanup_config(&alias).is_err());
+    for invalid in [
+        input.replace("http://127.0.0.1:4096/private", "http://remote.invalid"),
+        input.replace(
+            "http://127.0.0.1:4096/private",
+            "https://user:password@example.invalid",
+        ),
+        input.replace("retry_seconds=7", "retry_seconds=0"),
+        format!("{input}[[agent_cleanup.opencode]]\nendpoint='http://127.0.0.1:4096/private/'\n"),
+        "x".repeat(1024 * 1024 + 1),
+    ] {
+        fs::write(&path, invalid)?;
+        assert!(load_agent_cleanup_config(&path).is_err());
+    }
+    let fifo = temporary.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()?
+            .success()
+    );
+    assert!(load_agent_cleanup_config(&fifo).is_err());
+    Ok(())
+}
+
 fn write(path: &Path, contents: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

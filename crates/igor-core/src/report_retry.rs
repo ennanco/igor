@@ -85,6 +85,7 @@ impl ActionRepository<'_> {
         }
         let spec: ReportActionSpec = from_json(row.get("spec_json"), "report retry action")?;
         let mut policy = live_policy.clone();
+        spec.apply_generator_override(&mut policy);
         policy.output = normalized_path(&candidate.project.root, &policy.output)?;
         policy.prompt_file = normalized_path(&candidate.project.root, &policy.prompt_file)?;
         if spec.project != candidate.project

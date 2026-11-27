@@ -1,5 +1,9 @@
 // Disposable migration fixtures only: reconstruct pre-ledger databases for upgrade tests.
-pub const REMOVE_REPORT_LEDGER: &str = "
+pub const REMOVE_REPORT_LEDGER: &str = concat!(
+    include_str!("remove_agent_report_replay.sql"),
+    include_str!("remove_agent_report_outputs.sql"),
+    include_str!("remove_agent_session_intents.sql"),
+    "
 DROP TRIGGER IF EXISTS report_action_success_guard;
 DROP TRIGGER IF EXISTS report_runs_no_delete;
 DROP TRIGGER IF EXISTS report_runs_update_guard;
@@ -22,4 +26,5 @@ ALTER TABLE report_runs DROP COLUMN publication_phase;
 ALTER TABLE report_runs DROP COLUMN prepared_at;
 ALTER TABLE report_runs DROP COLUMN published_at;
 DELETE FROM _sqlx_migrations WHERE version = 23;
-";
+"
+);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ReportConfig, ReportTrigger};
+use crate::{ReportConfig, ReportGenerator, ReportTrigger};
 
 pub const REPORT_ACTION_VERSION: u32 = 1;
 const PAGE_SIZE: i64 = 64;
@@ -21,6 +21,21 @@ pub struct ReportActionSpec {
     pub report: ReportConfig,
     #[serde(default)]
     pub origin: ReportOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_override: Option<ReportGenerator>,
+}
+
+impl ReportActionSpec {
+    pub(super) fn valid_generator_override(&self) -> bool {
+        self.generator_override.is_none_or(|generator| {
+            matches!(self.origin, ReportOrigin::Manual { .. }) && self.report.generator == generator
+        })
+    }
+    pub(super) fn apply_generator_override(&self, policy: &mut ReportConfig) {
+        if let Some(generator) = self.generator_override {
+            policy.generator = generator;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -41,6 +56,9 @@ pub struct ReportRequestReceipt {
     pub generation: GenerationIdentity,
     pub output: PathBuf,
     pub state: ActionState,
+    pub generator: ReportGenerator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_override: Option<ReportGenerator>,
 }
 
 fn report_key(family: FamilyId, generation: GenerationId) -> String {
@@ -90,11 +108,23 @@ impl ActionRepository<'_> {
         config: &ReportConfig,
         request_id: ActionId,
     ) -> PersistenceResult<ReportRequestReceipt> {
+        self.enqueue_manual_report_with_generator(candidate, config, request_id, None)
+            .await
+    }
+
+    pub async fn enqueue_manual_report_with_generator(
+        &self,
+        candidate: &ReportCandidate,
+        config: &ReportConfig,
+        request_id: ActionId,
+        generator: Option<ReportGenerator>,
+    ) -> PersistenceResult<ReportRequestReceipt> {
         self.enqueue_report(
             candidate,
             config,
             ReportOrigin::Manual { request_id },
             request_id,
+            generator,
         )
         .await?
         .ok_or(PersistenceError::Conflict {
@@ -141,6 +171,7 @@ impl ActionRepository<'_> {
             config,
             ReportOrigin::FamilyCompleted,
             ActionId::new(),
+            None,
         )
         .await
     }
@@ -151,6 +182,7 @@ impl ActionRepository<'_> {
         config: &ReportConfig,
         origin: ReportOrigin,
         id: ActionId,
+        generator_override: Option<ReportGenerator>,
     ) -> PersistenceResult<Option<ActionId>> {
         if !config.enabled && origin == ReportOrigin::FamilyCompleted {
             return Ok(None);
@@ -173,6 +205,11 @@ impl ActionRepository<'_> {
             )
             .await?
             {
+                if receipt.generator_override != generator_override {
+                    return Err(PersistenceError::Conflict {
+                        entity: "report request generator",
+                    });
+                }
                 return Ok(Some(receipt.action_id));
             }
             if !config.enabled {
@@ -180,6 +217,9 @@ impl ActionRepository<'_> {
             }
         }
         let mut config = config.clone();
+        if let Some(generator) = generator_override {
+            config.generator = generator;
+        }
         config.output = normalized_path(&candidate.project.root, &config.output)?;
         config.prompt_file = normalized_path(&candidate.project.root, &config.prompt_file)?;
         match validate_report_candidate(&mut transaction, candidate).await {
@@ -199,6 +239,7 @@ impl ActionRepository<'_> {
             project: candidate.project.clone(),
             report: config,
             origin,
+            generator_override,
         };
         let key = action_key(&spec);
         let existing = sqlx::query("SELECT id, project_id, kind, job_id, attempt_id, spec_json FROM actions WHERE idempotency_key = ?")
@@ -297,6 +338,7 @@ pub(super) async fn action_receipt(
         });
     }
     if spec.schema_version != REPORT_ACTION_VERSION
+        || !spec.valid_generator_override()
         || (manual && spec.origin != (ReportOrigin::Manual { request_id }))
         || matches!(spec.origin, ReportOrigin::Manual { request_id: original } if original != request_id)
         || row.get::<String, _>("project_id") != spec.project.id.to_string()
@@ -325,6 +367,8 @@ pub(super) async fn action_receipt(
         generation: spec.generation,
         output: spec.report.output,
         state,
+        generator: spec.report.generator,
+        generator_override: spec.generator_override,
     }))
 }
 

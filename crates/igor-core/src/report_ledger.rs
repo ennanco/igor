@@ -144,13 +144,36 @@ pub(super) async fn prepare_run(
     prepared: &PreparedReport,
 ) -> PersistenceResult<ReportId> {
     let spec = json(&prepared.spec, "report run spec")?;
-    let rows = sqlx::query("SELECT id, context_hash, context_json, spec_json, output_hash, lease_id FROM report_runs WHERE action_id = ? AND state = 'generating' ORDER BY output_hash IS NOT NULL DESC, id")
+    let rows = sqlx::query("SELECT r.id, r.context_hash, r.context_json, r.spec_json, r.output_hash, r.lease_id, EXISTS(SELECT 1 FROM agent_report_outcomes o WHERE o.report_run_id=r.id AND o.outcome='captured') AS captured, (SELECT count(*) FROM agent_sessions s WHERE s.report_run_id=r.id AND s.scope_json IS NOT NULL) AS managed_sessions, (SELECT count(*) FROM agent_sessions s WHERE s.report_run_id=r.id AND s.scope_json IS NOT NULL AND s.phase!='retired') AS pending_sessions FROM report_runs r WHERE r.action_id = ? AND r.state = 'generating' ORDER BY r.output_hash IS NOT NULL DESC, captured DESC, r.id")
         .bind(claim.record_id.to_string()).fetch_all(&mut **tx).await.map_err(|e| db("find resumable report run", e))?;
     let mut selected = None;
     for row in &rows {
+        if !row.get::<bool, _>("captured")
+            && row.get::<i64, _>("managed_sessions") > 0
+            && row.get::<Option<String>, _>("lease_id").as_deref()
+                != Some(claim.lease_id.to_string().as_str())
+        {
+            if row.get::<Option<String>, _>("output_hash").is_none() {
+                continue;
+            }
+            if row.get::<i64, _>("pending_sessions") > 0 {
+                return Err(PersistenceError::Conflict {
+                    entity: "prepared report session cleanup",
+                });
+            }
+        }
         if row.get::<String, _>("context_hash") == prepared.context_hash
             && row.get::<String, _>("spec_json") == spec
         {
+            if prepared.spec.report.generator != crate::ReportGenerator::Deterministic
+                && !row.get::<bool, _>("captured")
+                && row.get::<Option<String>, _>("output_hash").is_some()
+            {
+                return Err(PersistenceError::InvalidValue {
+                    entity: "agent report publication intent",
+                    value: "prepared agent report has no durable body".into(),
+                });
+            }
             if row.get::<String, _>("context_json") != json(&prepared.context, "report context")? {
                 return Err(PersistenceError::InvalidValue {
                     entity: "report context checksum",
@@ -344,13 +367,15 @@ pub(super) async fn finish_runs(
     finish: RunFinish,
     reason: &str,
 ) -> PersistenceResult<()> {
-    let rows = sqlx::query("SELECT id, project_id, output_hash FROM report_runs WHERE action_id = ? AND state = 'generating' AND (? OR lease_id = ?)")
+    let rows = sqlx::query("SELECT id, project_id, output_hash, EXISTS(SELECT 1 FROM agent_report_outcomes o WHERE o.report_run_id=report_runs.id AND o.outcome='captured') AS captured, EXISTS(SELECT 1 FROM agent_sessions s WHERE s.report_run_id=report_runs.id AND s.output_read_started=1 AND s.phase='observed') AS recovering FROM report_runs WHERE action_id = ? AND state = 'generating' AND (? OR lease_id = ?)")
         .bind(action.to_string()).bind(matches!(finish, RunFinish::Cancel | RunFinish::Failed)).bind(lease.to_string()).fetch_all(&mut **tx).await.map_err(|e| db("read interrupted report runs", e))?;
     for row in rows {
         let id: ReportId = parse_id(row.get("id"), "interrupted report")?;
         let project = parse_id(row.get("project_id"), "report project")?;
         if matches!(finish, RunFinish::Defer | RunFinish::Retry)
-            && row.get::<Option<String>, _>("output_hash").is_some()
+            && (row.get::<Option<String>, _>("output_hash").is_some()
+                || row.get::<bool, _>("captured")
+                || row.get::<bool, _>("recovering"))
         {
             sqlx::query("UPDATE report_runs SET error = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND state = 'generating'")
                 .bind(reason).bind(id.to_string()).execute(&mut **tx).await.map_err(|e| db("retain uncertain report intent", e))?;

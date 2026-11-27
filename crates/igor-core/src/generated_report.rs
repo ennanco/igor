@@ -13,8 +13,9 @@ use crate::report_publication::{
     LockedStagedReport, resolve_report_output, stage_authorized_report,
 };
 use crate::{
-    Project, PublishedReport, ReportConfig, ReportContext, ReportGenerator, ReportMode,
-    ReportPublicationError, ReportRenderError, StagedReport, render_report_markdown,
+    AgentBackend, AgentRequest, Project, PublishedReport, ReportConfig, ReportContext,
+    ReportGenerator, ReportMode, ReportPublicationError, ReportRenderError, StagedReport,
+    ValidatedAgentReport, render_report_markdown,
 };
 
 const MAX_CLAIM_LINE_BYTES: u64 = 384;
@@ -31,6 +32,8 @@ pub enum GeneratedReportError {
     ProjectMismatch,
     #[error("report context is provisional, not ready for generated-file publication")]
     NotReady,
+    #[error("validated agent report does not match the request, generator or context")]
+    AgentBindingMismatch,
     #[error(transparent)]
     Render(#[from] ReportRenderError),
     #[error(transparent)]
@@ -120,6 +123,54 @@ pub fn stage_generated_report(
         return Err(GeneratedReportError::NotReady);
     }
     let body = render_report_markdown(context)?;
+    stage_generated_body(project, config, &body)
+}
+
+/// Stage validated agent text with Igor's ownership claim and atomic publisher.
+/// The caller separately owns live action/lease checks and durable journaling.
+pub fn stage_agent_generated_report(
+    project: &Project,
+    config: &ReportConfig,
+    context: &ReportContext,
+    request: &AgentRequest,
+    validated: &ValidatedAgentReport,
+) -> Result<StagedGeneratedReport, GeneratedReportError> {
+    if !config.enabled {
+        return Err(GeneratedReportError::Disabled);
+    }
+    match config.mode {
+        ReportMode::ReplaceGeneratedFile => {}
+    }
+    if context.family.project_id != project.id {
+        return Err(GeneratedReportError::ProjectMismatch);
+    }
+    if !context_ready(context) {
+        return Err(GeneratedReportError::NotReady);
+    }
+    let capture = validated.capture();
+    let binding = capture.report_binding();
+    let generator = match capture.backend() {
+        AgentBackend::Pi => ReportGenerator::Pi,
+        AgentBackend::Opencode => ReportGenerator::Opencode,
+    };
+    if config.generator != generator
+        || capture.validate_request(request).is_err()
+        || binding.project_id != project.id
+        || binding.family_id != context.family.id
+        || binding.generation_id != context.generation.identity.id
+        || !crate::agent_context::source_context_hash(context)
+            .is_ok_and(|hash| hash == binding.source_context_sha256)
+    {
+        return Err(GeneratedReportError::AgentBindingMismatch);
+    }
+    stage_generated_body(project, config, capture.markdown())
+}
+
+pub(crate) fn stage_generated_body(
+    project: &Project,
+    config: &ReportConfig,
+    body: &str,
+) -> Result<StagedGeneratedReport, GeneratedReportError> {
     let output = resolve_report_output(&project.root, &config.output)?;
     let relative = output
         .strip_prefix(&project.root)
